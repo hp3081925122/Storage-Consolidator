@@ -1,7 +1,7 @@
 package org.hp.storage_consolidator.mixin.client;
 
 import com.tom.storagemod.screen.AbstractStorageTerminalScreen;
-import com.tom.storagemod.screen.widget.EnumCycleButton;
+import com.tom.storagemod.screen.widget.ToggleButton;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
@@ -17,16 +17,17 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * 在 Tom's Storage 终端左侧增加一键整理按钮。
+ * 在 Tom's Storage 终端控制按钮列的最下方增加一键整理按钮。
  */
 @OnlyIn(Dist.CLIENT)
 @Mixin(value = AbstractStorageTerminalScreen.class, remap = false)
 public abstract class TomStorageTerminalScreenMixin extends Screen {
+    /** Tom's Storage 控制列中最后一个原生按钮。 */
     @Shadow
-    protected EnumCycleButton<?> buttonSortingType;
+    protected ToggleButton buttonTallMode;
 
     /**
-     * 在 Tom's Storage 原有控制按钮之后加入整理按钮。
+     * 在 Tom's Storage 原有控制按钮列的最下方加入整理按钮。
      */
     protected TomStorageTerminalScreenMixin(Component title) {
         super(title);
@@ -37,6 +38,10 @@ public abstract class TomStorageTerminalScreenMixin extends Screen {
      */
     @Inject(method = "init", at = @At("TAIL"))
     private void storageConsolidator$addConsolidateButton(CallbackInfo callbackInfo) {
+        int buttonWidth = 20;
+        int buttonHeight = 20;
+        int buttonX = buttonTallMode.getX() + (buttonTallMode.getWidth() - buttonWidth) / 2;
+        int buttonY = buttonTallMode.getY() + buttonTallMode.getHeight();
         addRenderableWidget(Button.builder(
                 Component.translatable("button.storage_consolidator.consolidate"),
                 button -> {
@@ -45,6 +50,6 @@ public abstract class TomStorageTerminalScreenMixin extends Screen {
                         minecraft.getConnection().send(new ServerboundCustomPayloadPacket(ConsolidateRequestPayload.INSTANCE));
                     }
                 }
-        ).bounds(buttonSortingType.getX() - 24, buttonSortingType.getY(), 20, 20).build());
+        ).bounds(buttonX, buttonY, buttonWidth, buttonHeight).build());
     }
 }

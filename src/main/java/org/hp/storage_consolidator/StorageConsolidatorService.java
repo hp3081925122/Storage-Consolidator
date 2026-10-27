@@ -226,7 +226,6 @@ public final class StorageConsolidatorService {
         try {
             handler = access.getPlatformHandler();
         } catch (RuntimeException exception) {
-            Storage_consolidator.LOGGER.debug("Skipped inventory source because its handler could not be read", exception);
             return;
         }
         if (handler == null || handler.getSlots() <= 0 || !seenHandlers.add(handler)) {
@@ -237,12 +236,10 @@ public final class StorageConsolidatorService {
         BlockPos position = findPosition(access);
         if (position == null && Config.skipUnknownSources) {
             diagnostic("source_unknown_position", null, null);
-            Storage_consolidator.LOGGER.debug("Skipped an inventory source with no resolvable block position");
             return;
         }
         if (position != null && !level.isLoaded(position)) {
             diagnostic("source_unloaded", new SlotRef(handler, position, 0, -1), null);
-            Storage_consolidator.LOGGER.debug("Skipped an unloaded inventory source at {}", position);
             return;
         }
 
@@ -250,7 +247,6 @@ public final class StorageConsolidatorService {
             ResourceLocation blockId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(position).getBlock());
             if (blockId != null && Config.blockedSourceModIds.contains(blockId.getNamespace())) {
                 diagnostic("source_blocked_namespace", new SlotRef(handler, position, 0, -1), null);
-                Storage_consolidator.LOGGER.debug("Skipped blocked inventory source {} at {}", blockId, position);
                 return;
             }
         }
@@ -607,6 +603,13 @@ public final class StorageConsolidatorService {
                 diagnostic("candidate_full", source, candidate);
                 return;
             }
+            // 记录已经超过物品默认堆叠上限的候选，确认排序使用了存储容器容量。
+            if (limit > group.template().getMaxStackSize() && targetStack.getCount() >= group.template().getMaxStackSize()) {
+                Storage_consolidator.LOGGER.debug(
+                        "Storage consolidation expanded-capacity candidate: slot={}, current={}, capacity={}, itemMax={}, handler={}",
+                        candidate.index(), targetStack.getCount(), limit, group.template().getMaxStackSize(), candidate.handler().getClass().getName()
+                );
+            }
             // 已经参与本组整理的来源槽位清空后不能重新作为空目标，否则可能把物品重新分散回去。
             if (targetStack.isEmpty() && group.members().contains(physicalSlot(candidate))) {
                 diagnostic("candidate_emptied_source", source, candidate);
@@ -619,10 +622,6 @@ public final class StorageConsolidatorService {
             // Sophisticated Storage 的 void 升级会把插入结果报告为空栈，但实际不保存物品；检测到后跳过该目标。
             if (hasVoidUpgrade(candidate.handler(), voidUpgradeCache)) {
                 diagnostic("candidate_void_or_unknown_upgrade", source, candidate);
-                Storage_consolidator.LOGGER.debug(
-                        "Skipped a Sophisticated Storage target slot with a void upgrade: slot={}",
-                        candidate.index()
-                );
                 return;
             }
 
@@ -651,10 +650,6 @@ public final class StorageConsolidatorService {
         try {
             inspectedHandler = unwrapFilteredHandler(handler);
         } catch (RuntimeException exception) {
-            Storage_consolidator.LOGGER.debug(
-                    "Could not unwrap an inventory handler for void upgrade inspection; skipping it as a safety measure",
-                    exception
-            );
             return true;
         }
         Class<?> currentType = inspectedHandler.getClass();
@@ -681,17 +676,10 @@ public final class StorageConsolidatorService {
             } catch (NoSuchMethodException ignored) {
                 currentType = currentType.getSuperclass();
             } catch (ReflectiveOperationException | RuntimeException exception) {
-                Storage_consolidator.LOGGER.debug(
-                        "Could not inspect Sophisticated Storage void upgrade state; skipping the handler as a safety measure",
-                        exception
-                );
                 return true;
             }
         }
 
-        Storage_consolidator.LOGGER.debug(
-                "Sophisticated Storage handler has no recognizable void upgrade method; skipping it as a safety measure"
-        );
         return true;
     }
 
@@ -742,7 +730,6 @@ public final class StorageConsolidatorService {
         try {
             return target.handler().isItemValid(target.index(), template);
         } catch (RuntimeException exception) {
-            Storage_consolidator.LOGGER.debug("Skipped a target slot because its validity check failed", exception);
             return false;
         }
     }
@@ -768,13 +755,12 @@ public final class StorageConsolidatorService {
             );
             return requested - remainder.getCount();
         } catch (RuntimeException exception) {
-            Storage_consolidator.LOGGER.debug("Skipped a target slot because its simulated insertion failed", exception);
             return 0;
         }
     }
 
     /**
-     * 计算同时受物品和目标槽位限制的实际堆叠上限。
+     * 读取处理器报告的真实容量，不把物品默认堆叠数误当成容器容量。
      */
     private static int effectiveStackLimit(SlotRef target, ItemStack template) {
         try {
@@ -784,9 +770,8 @@ public final class StorageConsolidatorService {
                 return access.storageConsolidator$canSort(target.index())
                         ? access.storageConsolidator$stackLimit(target.index(), template) : 0;
             }
-            return Math.min(target.handler().getSlotLimit(target.index()), template.getMaxStackSize());
+            return target.handler().getSlotLimit(target.index());
         } catch (RuntimeException exception) {
-            Storage_consolidator.LOGGER.debug("Could not read a target slot limit", exception);
             return 0;
         }
     }
@@ -818,7 +803,6 @@ public final class StorageConsolidatorService {
         try {
             extractedPreview = source.handler().extractItem(source.index(), possible, true);
         } catch (RuntimeException exception) {
-            Storage_consolidator.LOGGER.debug("Skipped a source slot because its simulated extraction failed", exception);
             diagnostic("transfer_simulated_extract_exception", source, target);
             return 0;
         }
@@ -831,7 +815,6 @@ public final class StorageConsolidatorService {
         try {
             extracted = source.handler().extractItem(source.index(), extractedPreview.getCount(), false);
         } catch (RuntimeException exception) {
-            Storage_consolidator.LOGGER.debug("Skipped a source slot because its extraction failed", exception);
             diagnostic("transfer_actual_extract_exception", source, target);
             return 0;
         }
@@ -1006,7 +989,6 @@ public final class StorageConsolidatorService {
             return stack == null ? ItemStack.EMPTY : stack.copy();
         } catch (RuntimeException exception) {
             diagnostic("slot_read_exception", slot, null);
-            Storage_consolidator.LOGGER.debug("Could not read an inventory slot", exception);
             return ItemStack.EMPTY;
         }
     }
