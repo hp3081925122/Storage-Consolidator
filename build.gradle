@@ -137,8 +137,9 @@ dependencies {
     // 依赖配置按当前目标版本实际构件为准。
 }
 
-// 在处理资源时替换 26.1.2 元数据与资源包中的项目属性。
+// 在处理资源时按 UTF-8 替换 26.1.2 元数据与资源包中的项目属性。
 tasks.withType(ProcessResources).configureEach {
+    filteringCharset = 'UTF-8'
     def replaceProperties = [minecraft_version: project.minecraft_version,
                              minecraft_version_range: project.minecraft_version_range,
                              neo_version: project.neo_version,
@@ -149,7 +150,7 @@ tasks.withType(ProcessResources).configureEach {
                              mod_license: project.mod_license,
                              mod_version: project.mod_version,
                              mod_authors: project.mod_authors,
-                             mod_description: project.mod_description,
+                             mod_description: new String(project.mod_description.getBytes('ISO-8859-1'), 'UTF-8'),
                              toms_storage_version_range: project.toms_storage_version_range]
     inputs.properties replaceProperties
     filesMatching(['META-INF/neoforge.mods.toml', 'pack.mcmeta']) {
