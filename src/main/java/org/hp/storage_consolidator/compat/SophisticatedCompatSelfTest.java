@@ -1,11 +1,14 @@
 package org.hp.storage_consolidator.compat;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.EntityBlock;
+import net.minecraftforge.common.capabilities.ForgeCapabilities;
+import net.minecraftforge.items.IItemHandler;
 import net.p3pp3rf1y.sophisticatedcore.api.IStorageWrapper;
 import net.p3pp3rf1y.sophisticatedcore.inventory.InventoryHandler;
 import net.p3pp3rf1y.sophisticatedcore.settings.memory.MemorySettingsCategory;
@@ -31,10 +34,8 @@ public final class SophisticatedCompatSelfTest {
             entity.setLevel(helper.getLevel());
             IStorageWrapper wrapper = (IStorageWrapper) entity.getClass().getMethod("getStorageWrapper").invoke(entity);
             InventoryHandler inventory = wrapper.getInventoryHandler();
-            // 从真实方块取得与 Tom 访问相同的外部能力处理器。
-            var cached = (net.minecraftforge.items.IItemHandler) entity.getClass()
-                    .getMethod("getExternalItemHandler", net.minecraft.core.Direction.class)
-                    .invoke(entity, net.minecraft.core.Direction.DOWN);
+            // 从真实方块取得与 Tom 访问相同的 Forge 外部能力处理器。
+            IItemHandler cached = entity.getCapability(ForgeCapabilities.ITEM_HANDLER, Direction.DOWN).orElseThrow(() -> new IllegalStateException("Missing item handler capability"));
             require(inventory instanceof SophisticatedInventoryAccess, "inventory mixin");
             var access = (SophisticatedInventoryAccess) inventory;
 
@@ -103,15 +104,19 @@ public final class SophisticatedCompatSelfTest {
             wrapper.getUpgradeHandler().setStackInSlot(0, new ItemStack(filterItem));
             var filters = wrapper.getUpgradeHandler().getWrappersThatImplement(net.p3pp3rf1y.sophisticatedcore.api.IIOFilterUpgrade.class);
             require(!filters.isEmpty(), "input filter upgrade active");
-            var filter = filters.get(0).getInputFilter().orElseThrow();
+            var filter = filters.get(0).getInputFilter().orElseThrow(() -> new IllegalStateException("Missing item handler capability"));
             filter.setAllowList(true);
             filter.getFilterHandler().setStackInSlot(0, new ItemStack(Items.DIRT));
             wrapper.refreshInventoryForInputOutput();
+            IItemHandler filtered = entity.getCapability(ForgeCapabilities.ITEM_HANDLER, Direction.DOWN).orElseThrow(() -> new IllegalStateException("Missing item handler capability"));
             try (var scope = new ConsolidationScope()) {
-                require(cached.insertItem(3, new ItemStack(Items.IRON_INGOT), false).getCount() == 1, "external input filter denied");
-                require(cached.insertItem(3, new ItemStack(Items.DIRT), false).isEmpty(), "external input filter allowed");
+                require(filtered.insertItem(3, new ItemStack(Items.IRON_INGOT), false).getCount() == 1, "external input filter denied");
+                require(filtered.insertItem(3, new ItemStack(Items.DIRT), false).isEmpty(), "external input filter allowed");
                 require(inventory.getStackInSlot(3).is(Items.DIRT), "external filter destination");
             }
+            wrapper.getUpgradeHandler().setStackInSlot(0, ItemStack.EMPTY);
+            wrapper.refreshInventoryForInputOutput();
+            cached = entity.getCapability(ForgeCapabilities.ITEM_HANDLER, Direction.DOWN).orElseThrow(() -> new IllegalStateException("Missing item handler capability"));
 
             // 自动合成升级不能把整理中的铁锭转换成铁块。
             var compactItem = BuiltInRegistries.ITEM.get(new ResourceLocation("sophisticatedstorage", "compacting_upgrade"));

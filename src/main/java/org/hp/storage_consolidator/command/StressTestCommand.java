@@ -3,7 +3,7 @@ package org.hp.storage_consolidator.command;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
-import com.tom.storagemod.block.InventoryCableBlock;
+import com.tom.storagemod.block.AbstractStorageTerminalBlock;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -29,13 +29,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 生成包含多种容器的整理压力测试场景。
+ * 生成包含多种容器的整理压力测试场景（使用单个连接器与紧凑立体阵列，避免多连接器引发的网络重建开销）。
  */
 public final class StressTestCommand {
     private static final int DEFAULT_SLOTS_PER_CONTAINER = 128;
     private static final int DEFAULT_COPIES_PER_TYPE = 32;
     private static final int MAX_COPIES_PER_TYPE = 64;
-    private static final int GRID_WIDTH = 16;
+    private static final int GRID_WIDTH = 8;
+    private static final int GRID_DEPTH = 8;
 
     private static final List<ResourceLocation> TEST_ITEMS = List.of(
             new ResourceLocation("minecraft", "dirt"),
@@ -56,16 +57,15 @@ public final class StressTestCommand {
             new ResourceLocation("minecraft", "netherrack")
     );
 
+    // 不包含主动向连接器漏物品的漏斗，避免测试时持续向网络注入碎片并拖慢服务端。
     private static final List<ContainerDefinition> CONTAINER_DEFINITIONS = List.of(
             new ContainerDefinition("Vanilla Chest", new ResourceLocation("minecraft", "chest")),
             new ContainerDefinition("Vanilla Barrel", new ResourceLocation("minecraft", "barrel")),
             new ContainerDefinition("Vanilla Shulker Box", new ResourceLocation("minecraft", "shulker_box")),
-            new ContainerDefinition("Vanilla Hopper", new ResourceLocation("minecraft", "hopper")),
             new ContainerDefinition("Sophisticated Chest", new ResourceLocation("sophisticatedstorage", "chest")),
             new ContainerDefinition("Sophisticated Barrel", new ResourceLocation("sophisticatedstorage", "barrel")),
             new ContainerDefinition("Sophisticated Diamond Chest", new ResourceLocation("sophisticatedstorage", "diamond_chest")),
-            new ContainerDefinition("Lootr Chest", new ResourceLocation("lootr", "lootr_chest")),
-            new ContainerDefinition("Tom's Filing Cabinet", new ResourceLocation("toms_storage", "filing_cabinet"))
+            new ContainerDefinition("Lootr Chest", new ResourceLocation("lootr", "lootr_chest"))
     );
 
     private StressTestCommand() {
@@ -103,7 +103,7 @@ public final class StressTestCommand {
     }
 
     /**
-     * 在玩家前方放置 Tom's Storage 网络、不同模组容器，并写入大量可堆叠物品。
+     * 在玩家前方放置单个 Tom's Storage 连接器、对齐朝向的终端与紧凑容器阵列，并写入大量可堆叠物品。
      */
     private static int execute(
             CommandContext<CommandSourceStack> context,
@@ -115,15 +115,13 @@ public final class StressTestCommand {
         ServerPlayer player = source.getPlayerOrException();
         ServerLevel level = player.serverLevel();
         Block terminalBlock = getBlock(new ResourceLocation("toms_storage", "ts.storage_terminal"));
-        Block cableBlock = getBlock(new ResourceLocation("toms_storage", "ts.inventory_cable"));
         Block connectorBlock = getBlock(new ResourceLocation("toms_storage", "ts.inventory_connector"));
         Storage_consolidator.LOGGER.debug(
-                "Stress test block lookup: terminal={}, cable={}, connector={}",
+                "Stress test block lookup: terminal={}, connector={}",
                 terminalBlock != null,
-                cableBlock != null,
                 connectorBlock != null
         );
-        if (terminalBlock == null || cableBlock == null || connectorBlock == null) {
+        if (terminalBlock == null || connectorBlock == null) {
             source.sendFailure(Component.translatable("message.storage_consolidator.stress.no_terminal"));
             return 0;
         }
@@ -139,34 +137,39 @@ public final class StressTestCommand {
         Direction forward = player.getDirection();
         Direction side = forward.getClockWise();
         BlockPos terminalPos = player.blockPosition().relative(forward, 5);
+        BlockPos connectorPos = terminalPos.relative(forward);
         int totalContainers = availableContainers.size() * copiesPerType;
         List<PlacedContainer> placedContainers = new ArrayList<>(totalContainers);
-        List<BlockPos> cablePositions = new ArrayList<>(totalContainers);
 
-        // 先铺设测试区域的支撑方块，避免生成的容器悬空。
+        // 先铺设支撑方块并放置唯一连接器与紧贴其正面的终端（FACING 指向连接器所在方向）。
         placeBlock(level, terminalPos.below(), Blocks.STONE.defaultBlockState());
-        placeBlock(level, terminalPos, terminalBlock.defaultBlockState());
-        for (int index = 0; index < totalContainers; index++) {
-            int row = index / GRID_WIDTH;
-            int column = index % GRID_WIDTH;
-            ContainerDefinition definition = availableContainers.get(index % availableContainers.size());
-            BlockPos cablePos = terminalPos.relative(side, column + 1).relative(forward, row);
-            BlockPos connectorPos = cablePos.above();
-            BlockPos containerPos = connectorPos.above();
-            placeBlock(level, cablePos.below(), Blocks.STONE.defaultBlockState());
-            placeBlock(level, cablePos, cableBlock.defaultBlockState());
-            placeBlock(level, connectorPos, connectorBlock.defaultBlockState());
-            placeBlock(level, containerPos, getBlock(definition.blockId()).defaultBlockState());
-            cablePositions.add(cablePos);
-            placedContainers.add(new PlacedContainer(containerPos, definition));
+        placeBlock(level, connectorPos.below(), Blocks.STONE.defaultBlockState());
+        placeBlock(level, connectorPos, connectorBlock.defaultBlockState());
+        BlockState terminalState = terminalBlock.defaultBlockState();
+        if (terminalState.hasProperty(AbstractStorageTerminalBlock.FACING)) {
+            terminalState = terminalState.setValue(AbstractStorageTerminalBlock.FACING, forward);
         }
+        placeBlock(level, terminalPos, terminalState);
 
-        // 所有方块落位后再一次性计算线缆连接，减少逐格更新引发的能力缓存失效。
-        for (BlockPos cablePos : cablePositions) {
-            BlockState state = level.getBlockState(cablePos);
-            if (state.getBlock() instanceof InventoryCableBlock cable) {
-                level.setBlock(cablePos, cable.withConnectionProperties(level, cablePos), Block.UPDATE_CLIENTS);
+        // 将所有容器以 8x8xH 紧凑阵列紧贴在唯一连接器后方，确保全部处于连接器默认扫描半径内。
+        int layerSize = GRID_WIDTH * GRID_DEPTH;
+        for (int index = 0; index < totalContainers; index++) {
+            int layer = index / layerSize;
+            int inLayer = index % layerSize;
+            int row = inLayer / GRID_WIDTH;
+            int column = inLayer % GRID_WIDTH;
+            // 按三维坐标错位选取容器类型，尽量减少同类普通箱子相邻自动合并。
+            int typeIndex = (column + row * 3 + layer * 5) % availableContainers.size();
+            ContainerDefinition definition = availableContainers.get(typeIndex);
+            BlockPos containerPos = connectorPos
+                    .relative(forward, row + 1)
+                    .relative(side, column)
+                    .above(layer);
+            if (layer == 0) {
+                placeBlock(level, containerPos.below(), Blocks.STONE.defaultBlockState());
             }
+            placeBlock(level, containerPos, getBlock(definition.blockId()).defaultBlockState());
+            placedContainers.add(new PlacedContainer(containerPos, definition));
         }
 
         int actualStacks = 0;
@@ -209,7 +212,6 @@ public final class StressTestCommand {
      * 通过 Forge 物品能力向容器的每个槽位写入不同数量的可堆叠物品。
      */
     private static int fillContainer(ServerLevel level, BlockPos position, int slotsPerContainer, int containerIndex) {
-        BlockState state = level.getBlockState(position);
         BlockEntity blockEntity = level.getBlockEntity(position);
         IItemHandler handler = blockEntity == null
                 ? null

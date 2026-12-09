@@ -6,6 +6,9 @@
   "refmap": "storage_consolidator.refmap.json",
   "mixins": [
     "SophisticatedInventoryMixin",
+    "TomStorageCableConnectorMixin",
+    "TomStorageInventoryConnectorMixin",
+    "TomStorageMultiItemHandlerMixin",
     "TomStorageTerminalBlockEntityMixin"
   ],
   "client": [

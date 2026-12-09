@@ -1,6 +1,9 @@
 package org.hp.storage_consolidator;
 
+import com.tom.storagemod.block.AbstractStorageTerminalBlock;
+import com.tom.storagemod.block.InventoryProxyBlock;
 import com.tom.storagemod.gui.StorageTerminalMenu;
+import com.tom.storagemod.tile.InventoryProxyBlockEntity;
 import com.tom.storagemod.tile.StorageTerminalBlockEntity;
 import com.tom.storagemod.util.FilteredInventoryHandler;
 import com.tom.storagemod.util.IProxy;
@@ -15,7 +18,9 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.common.util.LazyOptional;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.server.ServerStoppedEvent;
@@ -23,6 +28,8 @@ import net.minecraftforge.items.IItemHandler;
 import net.minecraftforge.items.wrapper.InvWrapper;
 import net.minecraftforge.items.wrapper.SidedInvWrapper;
 import org.hp.storage_consolidator.access.SophisticatedInventoryAccess;
+import org.hp.storage_consolidator.access.TomStorageMultiItemHandlerAccess;
+import org.hp.storage_consolidator.access.TomStorageSourceLocation;
 import org.hp.storage_consolidator.access.TomStorageTerminalAccess;
 import org.hp.storage_consolidator.compat.ConsolidationScope;
 
@@ -231,13 +238,13 @@ public final class StorageConsolidatorService {
         private long moved;
         private int slotOrder;
 
-        private final Deque<Iterator<IItemHandler>> pending = new ArrayDeque<>();
+        private final Deque<Iterator<PendingHandler>> pending = new ArrayDeque<>();
         private final Set<IItemHandler> seenHandlers = Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<PhysicalSlot> seenPhysicalSlots = new HashSet<>();
         private final Set<IItemHandler> failedHandlers = Collections.newSetFromMap(new IdentityHashMap<>());
         private final Map<IItemHandler, Boolean> voidCache = new IdentityHashMap<>();
         private final List<InventorySource> sources = new ArrayList<>();
-        private final Map<BlockPos, BlockEntity> sourceEntities = new HashMap<>();
+        private final Map<TomStorageSourceLocation, BlockEntity> sourceEntities = new HashMap<>();
 
         private final Map<ItemKey, ItemGroup> groupMap = new HashMap<>();
         private final ItemLookupKey lookupKey = new ItemLookupKey();
@@ -270,7 +277,10 @@ public final class StorageConsolidatorService {
             this.terminal = terminal;
             this.level = level;
             this.root = root;
-            this.pending.push(List.of(root).iterator());
+            TomStorageSourceLocation rootLocation = root instanceof MultiItemHandler
+                    ? null
+                    : resolveTerminalTargetLocation(terminal, level);
+            this.pending.push(List.of(new PendingHandler(root, rootLocation)).iterator());
         }
 
         private boolean process(TickBudget budget) {
@@ -298,21 +308,30 @@ public final class StorageConsolidatorService {
                 stage = STAGE_SCAN_SLOTS;
                 return;
             }
-            Iterator<IItemHandler> iterator = pending.peek();
+            Iterator<PendingHandler> iterator = pending.peek();
             if (!iterator.hasNext()) {
                 pending.pop();
                 return;
             }
-            IItemHandler handler = iterator.next();
+            PendingHandler entry = iterator.next();
+            IItemHandler handler = entry.handler();
             if (handler == null || !seenHandlers.add(handler)) {
                 return;
             }
 
             if (handler instanceof MultiItemHandler multi) {
-                List<IItemHandler> snapshot = new ArrayList<>();
+                TomStorageMultiItemHandlerAccess locationAccess = multi instanceof TomStorageMultiItemHandlerAccess access
+                        ? access
+                        : null;
+                List<PendingHandler> snapshot = new ArrayList<>();
                 for (LazyOptional<IItemHandler> optional : multi.getHandlers()) {
                     if (optional != null && optional.isPresent()) {
-                        optional.ifPresent(snapshot::add);
+                        optional.ifPresent(child -> {
+                            TomStorageSourceLocation childLocation = locationAccess != null
+                                    ? locationAccess.storageConsolidator$getLocation(child)
+                                    : null;
+                            snapshot.add(new PendingHandler(child, childLocation));
+                        });
                     }
                 }
                 pending.push(snapshot.iterator());
@@ -327,7 +346,7 @@ public final class StorageConsolidatorService {
                 } catch (RuntimeException ignored) {
                 }
                 if (delegated instanceof MultiItemHandler) {
-                    pending.push(List.of(delegated).iterator());
+                    pending.push(List.of(new PendingHandler(delegated, null)).iterator());
                     return;
                 }
             }
@@ -345,25 +364,52 @@ public final class StorageConsolidatorService {
             }
 
             IItemHandler inspected = unwrapForInspection(handler);
-            BlockEntity blockEntity = findBlockEntity(inspected);
-            BlockPos position = blockEntity != null ? blockEntity.getBlockPos() : null;
-
-            if (position != null) {
-                if (!level.isLoaded(position) || blockEntity.isRemoved()) {
-                    return;
+            TomStorageSourceLocation location = entry.location();
+            BlockEntity blockEntity = null;
+            if (location == null) {
+                blockEntity = findBlockEntity(inspected);
+                if (blockEntity != null && blockEntity.getLevel() != null) {
+                    location = new TomStorageSourceLocation(blockEntity.getLevel(), blockEntity.getBlockPos().immutable());
                 }
-                ResourceLocation blockId = BuiltInRegistries.BLOCK.getKey(level.getBlockState(position).getBlock());
-                if (blockId != null && Config.blockedSourceModIds.contains(blockId.getNamespace())) {
-                    return;
-                }
-                sourceEntities.put(position, blockEntity);
-            } else if (isBlockedByHandlerClass(handler, inspected)) {
-                return;
             }
 
-            sources.add(new InventorySource(handler, position));
+            if (location == null) {
+                if (Config.skipUnknownSources) {
+                    Storage_consolidator.LOGGER.debug(
+                            "Skipped unknown consolidation source (skipUnknownSources=true): handler={}",
+                            handler.getClass().getName());
+                    return;
+                }
+                if (isBlockedByHandlerClass(handler, inspected)) {
+                    return;
+                }
+            } else {
+                Level sourceLevel = location.level();
+                BlockPos position = location.pos();
+                if (!sourceLevel.isLoaded(position)) {
+                    return;
+                }
+                if (blockEntity == null) {
+                    blockEntity = sourceLevel.getBlockEntity(position);
+                }
+                if (blockEntity != null && blockEntity.isRemoved()) {
+                    return;
+                }
+                ResourceLocation blockId = BuiltInRegistries.BLOCK.getKey(sourceLevel.getBlockState(position).getBlock());
+                if (blockId != null && Config.blockedSourceModIds.contains(blockId.getNamespace())) {
+                    Storage_consolidator.LOGGER.debug(
+                            "Skipped blocked consolidation source: blockId={}, pos={}",
+                            blockId, position);
+                    return;
+                }
+                if (blockEntity != null) {
+                    sourceEntities.put(location, blockEntity);
+                }
+            }
+
+            sources.add(new InventorySource(handler, location));
             Storage_consolidator.LOGGER.debug("Discovered consolidation source: index={}, pos={}, handler={}, slots={}",
-                    sources.size() - 1, position, handler.getClass().getName(), slots);
+                    sources.size() - 1, location != null ? location.pos() : null, handler.getClass().getName(), slots);
         }
 
         /**
@@ -392,7 +438,7 @@ public final class StorageConsolidatorService {
                 return;
             }
 
-            SlotRef slot = new SlotRef(inventory.handler(), inventory.position(), slotScan++, slotOrder++);
+            SlotRef slot = new SlotRef(inventory.handler(), inventory.location(), slotScan++, slotOrder++);
             if (!isLive(slot) || failedHandlers.contains(slot.handler())) {
                 return;
             }
@@ -916,14 +962,15 @@ public final class StorageConsolidatorService {
         }
 
         private boolean isLive(SlotRef slot) {
-            if (slot.position() == null) {
+            TomStorageSourceLocation location = slot.location();
+            if (location == null) {
                 return true;
             }
-            if (!level.isLoaded(slot.position())) {
+            if (!location.level().isLoaded(location.pos())) {
                 return false;
             }
-            BlockEntity expected = sourceEntities.get(slot.position());
-            return expected == null || level.getBlockEntity(slot.position()) == expected;
+            BlockEntity expected = sourceEntities.get(location);
+            return expected == null || location.level().getBlockEntity(location.pos()) == expected;
         }
 
         private ItemStack readRawStack(SlotRef slot) {
@@ -938,6 +985,43 @@ public final class StorageConsolidatorService {
                 return ItemStack.EMPTY;
             }
         }
+    }
+
+    /**
+     * 解析终端直接紧贴单个容器（或经由单级库存代理）时的目标方块坐标。
+     */
+    private static TomStorageSourceLocation resolveTerminalTargetLocation(
+            StorageTerminalBlockEntity terminal,
+            ServerLevel level
+    ) {
+        BlockState state = level.getBlockState(terminal.getBlockPos());
+        if (!state.hasProperty(AbstractStorageTerminalBlock.FACING)) {
+            return null;
+        }
+        Direction dir = state.getValue(AbstractStorageTerminalBlock.FACING);
+        if (state.hasProperty(AbstractStorageTerminalBlock.TERMINAL_POS)) {
+            AbstractStorageTerminalBlock.TerminalPos terminalPos = state.getValue(AbstractStorageTerminalBlock.TERMINAL_POS);
+            if (terminalPos == AbstractStorageTerminalBlock.TerminalPos.UP) {
+                dir = Direction.UP;
+            } else if (terminalPos == AbstractStorageTerminalBlock.TerminalPos.DOWN) {
+                dir = Direction.DOWN;
+            }
+        }
+        BlockPos targetPos = terminal.getBlockPos().relative(dir);
+        if (!level.isLoaded(targetPos)) {
+            return null;
+        }
+        BlockEntity targetEntity = level.getBlockEntity(targetPos);
+        if (targetEntity instanceof InventoryProxyBlockEntity) {
+            BlockState proxyState = level.getBlockState(targetPos);
+            if (proxyState.hasProperty(InventoryProxyBlock.FACING)) {
+                BlockPos proxiedPos = targetPos.relative(proxyState.getValue(InventoryProxyBlock.FACING));
+                if (level.isLoaded(proxiedPos)) {
+                    return new TomStorageSourceLocation(level, proxiedPos.immutable());
+                }
+            }
+        }
+        return new TomStorageSourceLocation(level, targetPos.immutable());
     }
 
     /**
@@ -1296,10 +1380,16 @@ public final class StorageConsolidatorService {
         }
     }
 
-    private record InventorySource(IItemHandler handler, BlockPos position) {
+    private record PendingHandler(IItemHandler handler, TomStorageSourceLocation location) {
     }
 
-    private record SlotRef(IItemHandler handler, BlockPos position, int index, int order) {
+    private record InventorySource(IItemHandler handler, TomStorageSourceLocation location) {
+    }
+
+    private record SlotRef(IItemHandler handler, TomStorageSourceLocation location, int index, int order) {
+        private BlockPos position() {
+            return location != null ? location.pos() : null;
+        }
     }
 
     private record GroupSlot(SlotRef slot, int initialCount, int limit) {

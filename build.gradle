@@ -43,7 +43,10 @@ minecraft {
         }
         client { property 'forge.enabledGameTestNamespaces', project.mod_id }
         server { args '--nogui' }
-        gameTestServer { property 'forge.enabledGameTestNamespaces', project.mod_id }
+        gameTestServer {
+            workingDirectory project.file('build/compat-test-run')
+            property 'forge.enabledGameTestNamespaces', project.mod_id
+        }
         data {
             workingDirectory project.file('run-data')
             args '--mod', project.mod_id, '--all', '--output', file('src/generated/resources/'), '--existing', file('src/main/resources/')
@@ -52,6 +55,27 @@ minecraft {
 }
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }
+
+// 生成最小空结构供 1.20.1 GameTest 兼容回归使用，避免依赖外部结构文件。
+def compatStructure = tasks.register('generateCompatStructure') {
+    def destination = layout.buildDirectory.dir('generated/compat-test-resources')
+    outputs.dir(destination)
+    doLast {
+        def file = destination.get().file('data/storage_consolidator/structures/compat_empty.nbt').asFile
+        file.parentFile.mkdirs()
+        new DataOutputStream(new java.util.zip.GZIPOutputStream(new FileOutputStream(file))).withCloseable { out ->
+            out.writeByte(10); out.writeUTF('')
+            out.writeByte(9); out.writeUTF('size'); out.writeByte(3); out.writeInt(3)
+            out.writeInt(4); out.writeInt(4); out.writeInt(4)
+            out.writeByte(9); out.writeUTF('palette'); out.writeByte(10); out.writeInt(1)
+            out.writeByte(8); out.writeUTF('Name'); out.writeUTF('minecraft:air'); out.writeByte(0)
+            out.writeByte(9); out.writeUTF('blocks'); out.writeByte(10); out.writeInt(0)
+            out.writeByte(9); out.writeUTF('entities'); out.writeByte(10); out.writeInt(0)
+            out.writeByte(0)
+        }
+    }
+}
+sourceSets.main.resources.srcDir(compatStructure)
 
 repositories {
     mavenLocal()
@@ -67,8 +91,10 @@ dependencies {
     minecraft "net.minecraftforge:forge:${project.minecraft_version}-${project.forge_version}"
     // Tom's Storage 1.20.1 Forge 的正式构件，整理功能直接使用其合并库存能力。
     implementation fg.deobf("curse.maven:toms-storage-378609:${project.toms_storage_curse_file}")
-    // Sophisticated 仅用于编译和本地兼容回归；实际整理逻辑仍保持可选兼容。
+    // Sophisticated 仅用于编译和本地开发/GameTest 兼容回归；不写入 mods.toml，实际整理仍为可选兼容。
     compileOnly fg.deobf("curse.maven:sophisticated-core-618298:${project.sophisticated_core_curse_file}")
+    runtimeOnly fg.deobf("curse.maven:sophisticated-core-618298:${project.sophisticated_core_curse_file}")
+    runtimeOnly fg.deobf("curse.maven:sophisticated-storage-619320:${project.sophisticated_storage_curse_file}")
 
     // 为 Mixin 注入生成当前映射环境对应的 refmap。
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
