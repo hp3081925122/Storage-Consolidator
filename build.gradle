@@ -1,10 +1,25 @@
 // 当前工程使用 Minecraft 1.20.1 Forge 47.4.23 的最小构建配置。
+buildscript {
+    repositories {
+        // MixinGradle 用于生成 Forge 运行时需要的 Mixin refmap。
+        maven { url = 'https://repo.spongepowered.org/repository/maven-public/' }
+        mavenCentral()
+    }
+    dependencies {
+        // 当前 Forge 1.20.1 工程使用 Mixin 0.7 构建插件。
+        classpath 'org.spongepowered:mixingradle:0.7-SNAPSHOT'
+    }
+}
+
 plugins {
     id 'eclipse'
     id 'idea'
     id 'maven-publish'
     id 'net.minecraftforge.gradle' version '[6.0,6.2)'
 }
+
+// 注册 Mixin 注入和 refmap 生成任务。
+apply plugin: 'org.spongepowered.mixin'
 
 version = project.mod_version
 group = project.mod_group_id
@@ -54,6 +69,15 @@ dependencies {
     implementation fg.deobf("curse.maven:toms-storage-378609:${project.toms_storage_curse_file}")
     // Sophisticated 仅用于编译和本地兼容回归；实际整理逻辑仍保持可选兼容。
     compileOnly fg.deobf("curse.maven:sophisticated-core-618298:${project.sophisticated_core_curse_file}")
+
+    // 为 Mixin 注入生成当前映射环境对应的 refmap。
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+}
+
+mixin {
+    // 将主源码集的注入映射写入正式构件。
+    add sourceSets.main, "${project.mod_id}.refmap.json"
+    config "${project.mod_id}.mixins.json"
 }
 
 // 将模板变量展开到 Forge 的 mods.toml。
@@ -69,7 +93,7 @@ tasks.named('processResources', ProcessResources).configure {
             mod_license: project.mod_license,
             mod_version: project.mod_version,
             mod_authors: project.mod_authors,
-            mod_description: project.mod_description,
+            mod_description: new String(project.mod_description.getBytes('ISO-8859-1'), 'UTF-8'),
             toms_storage_version_range: project.toms_storage_version_range
     ]
     inputs.properties replaceProperties

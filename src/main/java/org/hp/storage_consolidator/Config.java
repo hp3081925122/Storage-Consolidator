@@ -24,15 +24,21 @@ public final class Config {
     /** 是否跳过无法定位方块的库存来源。 */
     private static final ForgeConfigSpec.BooleanValue SKIP_UNKNOWN_SOURCES =
             BUILDER.comment(
-                    "无法解析到真实方块位置的库存是否跳过。开启可以避免处理未知的虚拟库存。",
-                    "Whether to skip inventories whose real block position cannot be resolved."
+                    "无法解析到真实方块位置的库存是否跳过。开启可以避免处理未知的虚拟库存。"
             ).define("skipUnknownSources", true);
+    /** 单次服务端 tick 用于整理的最大时间预算（毫秒）。 */
+    private static final ForgeConfigSpec.IntValue MAX_TICK_BUDGET_MS =
+            BUILDER.comment(
+                    "每次服务端 tick 用于整理的最大时间预算（毫秒）。调低可减少对 TPS 的影响，调高可加快大型仓储的整理速度。"
+            ).defineInRange("maxTickBudgetMs", 4, 1, 50);
     /** 对外暴露的配置规格。 */
     public static final ForgeConfigSpec SPEC = BUILDER.build();
     /** 规范化后的跳过模组集合。 */
     public static Set<String> blockedSourceModIds = Collections.emptySet();
     /** 是否跳过未知来源。 */
     public static boolean skipUnknownSources = true;
+    /** 单次服务端 tick 整理时间预算（毫秒）。 */
+    public static int maxTickBudgetMs = 4;
 
     /** 禁止实例化配置类。 */
     private Config() {
@@ -54,5 +60,6 @@ public final class Config {
                 .map(modId -> modId.toLowerCase(Locale.ROOT))
                 .collect(Collectors.toUnmodifiableSet());
         skipUnknownSources = SKIP_UNKNOWN_SOURCES.get();
+        maxTickBudgetMs = MAX_TICK_BUDGET_MS.get();
     }
 }

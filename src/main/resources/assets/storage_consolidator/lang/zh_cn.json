@@ -2,6 +2,7 @@
   "button.storage_consolidator.consolidate": "整理",
   "message.storage_consolidator.completed": "已整理 %s 个物品",
   "message.storage_consolidator.no_network": "当前终端没有可整理的库存网络",
+  "message.storage_consolidator.unavailable": "当前终端暂时无法访问库存网络",
   "message.storage_consolidator.started": "正在整理",
   "message.storage_consolidator.busy": "当前已有整理任务正在进行",
   "message.storage_consolidator.cancelled": "整理已取消：终端、距离或库存网络状态已改变",
