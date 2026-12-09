@@ -5,34 +5,15 @@ import net.neoforged.neoforge.transfer.ResourceHandler;
 import net.neoforged.neoforge.transfer.item.ItemResource;
 import net.neoforged.neoforge.transfer.resource.Resource;
 import net.neoforged.neoforge.transfer.transaction.TransactionContext;
-import org.hp.storage_consolidator.Storage_consolidator;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
-import java.util.concurrent.TimeUnit;
 
 /** 防止 Tom's Storage 多库存缓存短暂失效时把无槽处理器当作有效槽位访问。 */
 @SuppressWarnings("rawtypes")
 @Mixin(value = PlatformMultiInventoryAccess.class, remap = false)
 public abstract class TomStorageMultiInventoryAccessMixin {
-    private static long storageConsolidator$lastGuardLogNanos;
-
-    /** 低频记录失效槽位，避免大型库存网络因异常路径刷满日志。 */
-    private static void storageConsolidator$logGuardedAccess(String operation, ResourceHandler handler, int index) {
-        long now = System.nanoTime();
-        if (now - storageConsolidator$lastGuardLogNanos < TimeUnit.SECONDS.toNanos(5)) {
-            return;
-        }
-        storageConsolidator$lastGuardLogNanos = now;
-        Storage_consolidator.LOGGER.debug(
-                "Guarded invalid Tom's Storage multi-inventory access: operation={}, handler={}, index={}",
-                operation,
-                handler.getClass().getName(),
-                index
-        );
-    }
-
     /** 失效槽位没有数量，避免 EmptyResourceHandler 抛出索引异常。 */
     @Redirect(
             method = "getAmountAsLong",
@@ -45,7 +26,6 @@ public abstract class TomStorageMultiInventoryAccessMixin {
         try {
             return handler.getAmountAsLong(index);
         } catch (IndexOutOfBoundsException exception) {
-            storageConsolidator$logGuardedAccess("amount", handler, index);
             return 0L;
         }
     }
@@ -62,7 +42,6 @@ public abstract class TomStorageMultiInventoryAccessMixin {
         try {
             return handler.getResource(index);
         } catch (IndexOutOfBoundsException exception) {
-            storageConsolidator$logGuardedAccess("resource", handler, index);
             return ItemResource.EMPTY;
         }
     }
@@ -79,7 +58,6 @@ public abstract class TomStorageMultiInventoryAccessMixin {
         try {
             return handler.getCapacityAsLong(index, resource);
         } catch (IndexOutOfBoundsException exception) {
-            storageConsolidator$logGuardedAccess("capacity", handler, index);
             return 0L;
         }
     }
@@ -96,7 +74,6 @@ public abstract class TomStorageMultiInventoryAccessMixin {
         try {
             return handler.isValid(index, resource);
         } catch (IndexOutOfBoundsException exception) {
-            storageConsolidator$logGuardedAccess("validity", handler, index);
             return false;
         }
     }
@@ -119,7 +96,6 @@ public abstract class TomStorageMultiInventoryAccessMixin {
         try {
             return handler.insert(index, resource, amount, transaction);
         } catch (IndexOutOfBoundsException exception) {
-            storageConsolidator$logGuardedAccess("insert", handler, index);
             return 0;
         }
     }
@@ -142,7 +118,6 @@ public abstract class TomStorageMultiInventoryAccessMixin {
         try {
             return handler.extract(index, resource, amount, transaction);
         } catch (IndexOutOfBoundsException exception) {
-            storageConsolidator$logGuardedAccess("extract", handler, index);
             return 0;
         }
     }
