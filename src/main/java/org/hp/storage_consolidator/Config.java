@@ -32,14 +32,26 @@ public final class Config {
 
     private static final ModConfigSpec.IntValue MAX_TICK_BUDGET_MS =
             BUILDER.comment(
-                    "每次服务端 tick 用于整理的最大时间预算（毫秒）。调低可减少对 TPS 的影响，调高可加快大型仓储的整理速度。"
+                    "每次服务端 tick 用于整理的基础时间预算（毫秒）。调低可减少对 TPS 的影响，调高可加快大型仓储的整理速度。"
             ).defineInRange("maxTickBudgetMs", 4, 1, 50);
+
+    private static final ModConfigSpec.BooleanValue ADAPTIVE_TICK_BUDGET =
+            BUILDER.comment(
+                    "是否根据服务端近期平均刻耗时（MSPT）自适应调整单刻整理预算：服务端空闲时自动提速，高负载时自动回落保护 TPS。"
+            ).define("adaptiveTickBudget", true);
+
+    private static final ModConfigSpec.IntValue ADAPTIVE_MAX_TICK_BUDGET_MS =
+            BUILDER.comment(
+                    "开启自适应预算后，服务端空闲时单刻允许放宽到的最高时间预算（毫秒）。默认 16ms 仍保留充足余量以维持 20 TPS。"
+            ).defineInRange("adaptiveMaxTickBudgetMs", 16, 1, 40);
 
     public static final ModConfigSpec SPEC = BUILDER.build();
 
     public static Set<String> blockedSourceModIds = Collections.emptySet();
     public static boolean skipUnknownSources = true;
     public static int maxTickBudgetMs = 4;
+    public static boolean adaptiveTickBudget = true;
+    public static int adaptiveMaxTickBudgetMs = 16;
 
     private Config() {
     }
@@ -65,5 +77,7 @@ public final class Config {
                 .collect(Collectors.toUnmodifiableSet());
         skipUnknownSources = SKIP_UNKNOWN_SOURCES.get();
         maxTickBudgetMs = MAX_TICK_BUDGET_MS.get();
+        adaptiveTickBudget = ADAPTIVE_TICK_BUDGET.get();
+        adaptiveMaxTickBudgetMs = ADAPTIVE_MAX_TICK_BUDGET_MS.get();
     }
 }

@@ -35,6 +35,10 @@ neoForge {
 
             // 指定要加载的 GameTest 命名空间，空值表示全部命名空间。
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+            def selfmcpWindow = providers.gradleProperty('selfmcpWindow').orNull
+            if (selfmcpWindow != null) {
+                systemProperty 'selfmcp.window', selfmcpWindow
+            }
         }
 
         server {

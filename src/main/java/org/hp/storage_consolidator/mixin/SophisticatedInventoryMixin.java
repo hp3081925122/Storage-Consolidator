@@ -4,16 +4,21 @@ import net.minecraft.world.item.ItemStack;
 import net.neoforged.neoforge.transfer.item.ItemResource;
 import net.neoforged.neoforge.transfer.transaction.TransactionContext;
 import net.p3pp3rf1y.sophisticatedcore.api.IStorageWrapper;
-import net.p3pp3rf1y.sophisticatedcore.inventory.InventoryHandler;
 import net.p3pp3rf1y.sophisticatedcore.inventory.IInventoryPartHandler;
+import net.p3pp3rf1y.sophisticatedcore.inventory.InventoryHandler;
 import net.p3pp3rf1y.sophisticatedcore.settings.nosort.NoSortSettingsCategory;
 import org.hp.storage_consolidator.access.SophisticatedInventoryAccess;
 import org.hp.storage_consolidator.compat.ConsolidationScope;
-import org.spongepowered.asm.mixin.*;
-import org.spongepowered.asm.mixin.injection.*;
-import org.spongepowered.asm.mixin.injection.callback.*;
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Pseudo;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-/** 整理期间固定目标槽位，并抑制会消耗、变换或重分配物品的升级回调。 */
+/** 整理期间固定目标槽位，合并整箱存盘，并抑制会消耗、变换或重分配物品的升级回调。 */
 @Pseudo
 @Mixin(targets = "net.p3pp3rf1y.sophisticatedcore.inventory.InventoryHandler", remap = false)
 public abstract class SophisticatedInventoryMixin implements SophisticatedInventoryAccess {
@@ -85,7 +90,7 @@ public abstract class SophisticatedInventoryMixin implements SophisticatedInvent
         if (ConsolidationScope.active()) cir.setReturnValue(0);
     }
 
-    /** 正常存储更新与保存仍执行，仅抑制升级响应。 */
+    /** 正常存储更新仍执行，仅抑制升级响应。 */
     @Inject(method = "runOnAfterInsert(ILnet/neoforged/neoforge/transfer/transaction/TransactionContext;)V", at = @At("HEAD"), cancellable = true)
     private void storageConsolidator$afterInsert(int slot, TransactionContext transaction, CallbackInfo ci) {
         if (ConsolidationScope.active()) ci.cancel();
@@ -95,5 +100,13 @@ public abstract class SophisticatedInventoryMixin implements SophisticatedInvent
     @Inject(method = "runOnAfterExtract(ILnet/neoforged/neoforge/transfer/item/ItemResource;)V", at = @At("HEAD"), cancellable = true)
     private void storageConsolidator$afterExtract(int slot, ItemResource resource, CallbackInfo ci) {
         if (ConsolidationScope.active()) ci.cancel();
+    }
+
+    /** 整理期间合并同一容器的多次整箱存盘为每刻一次，避免每次槽位搬运重复序列化全箱 NBT。 */
+    @Inject(method = "saveInventory()V", at = @At("HEAD"), cancellable = true)
+    private void storageConsolidator$deferSaveInventory(CallbackInfo ci) {
+        if (ConsolidationScope.deferSave(this, ((InventoryHandler) (Object) this)::saveInventory)) {
+            ci.cancel();
+        }
     }
 }
