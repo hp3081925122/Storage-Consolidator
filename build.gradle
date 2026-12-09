@@ -106,8 +106,9 @@ mixin {
     config "${project.mod_id}.mixins.json"
 }
 
-// 将模板变量展开到 Forge 的 mods.toml。
+// 将模板变量按 UTF-8 展开到 Forge 的 mods.toml 与 pack.mcmeta。
 tasks.named('processResources', ProcessResources).configure {
+    filteringCharset = 'UTF-8'
     def replaceProperties = [
             minecraft_version: project.minecraft_version,
             minecraft_version_range: project.minecraft_version_range,
@@ -123,7 +124,7 @@ tasks.named('processResources', ProcessResources).configure {
             toms_storage_version_range: project.toms_storage_version_range
     ]
     inputs.properties replaceProperties
-    filesMatching(['META-INF/mods.toml']) { expand replaceProperties + [project: project] }
+    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) { expand replaceProperties + [project: project] }
 }
 
 tasks.named('jar', Jar).configure {
