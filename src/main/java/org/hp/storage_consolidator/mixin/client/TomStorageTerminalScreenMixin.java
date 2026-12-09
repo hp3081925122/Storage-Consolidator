@@ -36,14 +36,11 @@ public abstract class TomStorageTerminalScreenMixin extends Screen implements To
 
     @Inject(method = {"init()V", "m_7856_()V"}, at = @At("TAIL"), require = 1, allow = 1)
     private void storageConsolidator$addConsolidateButton(CallbackInfo callbackInfo) {
-        Component label = Component.translatable("button.storage_consolidator.consolidate");
+        int buttonWidth = 16;
         int buttonHeight = 16;
-        int anchorRight = buttonTallMode.getX() + buttonTallMode.getWidth();
-        int maxWidth = Math.max(16, anchorRight - 4);
-        // 按本地化文本宽度自适应加宽并右对齐侧边按钮列，避免“整理”二字在 16px 按钮内被裁剪。
-        int buttonWidth = Math.min(Math.max(16, this.font.width(label) + 8), maxWidth);
-        int buttonX = anchorRight - buttonWidth;
+        int buttonX = buttonTallMode.getX();
         int buttonY = buttonTallMode.getY() + 18;
+        Component label = Component.translatable("button.storage_consolidator.consolidate");
         storageConsolidator$consolidateButton = addRenderableWidget(Button.builder(
                 label,
                 button -> ConsolidateRequestPayload.sendToServer()
@@ -59,14 +56,11 @@ public abstract class TomStorageTerminalScreenMixin extends Screen implements To
         if (storageConsolidator$consolidateButton == null || buttonTallMode == null) {
             return;
         }
-        int buttonWidth = storageConsolidator$consolidateButton.getWidth();
-        int anchorRight = buttonTallMode.getX() + buttonTallMode.getWidth();
-        int nextX = anchorRight - buttonWidth;
+        int nextX = buttonTallMode.getX();
         int nextY = buttonTallMode.getY() + 18;
         if (nextY + 18 > maxBottomY) {
             nextY = buttonSortingType != null ? buttonSortingType.getY() : buttonTallMode.getY();
-            int baseLeft = buttonSortingType != null ? buttonSortingType.getX() : buttonTallMode.getX();
-            nextX = Math.max(2, baseLeft - buttonWidth - 2);
+            nextX -= 18;
         }
         storageConsolidator$consolidateButton.setPosition(nextX, nextY);
         Storage_consolidator.LOGGER.debug(

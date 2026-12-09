@@ -13,13 +13,20 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.CompoundContainer;
+import net.minecraft.world.Container;
 import net.minecraft.world.WorldlyContainer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BarrelBlockEntity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
+import net.minecraft.world.level.block.entity.TrappedChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.common.util.LazyOptional;
 import net.minecraftforge.event.TickEvent;
@@ -37,11 +44,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -60,6 +67,7 @@ import java.util.function.Supplier;
 public final class StorageConsolidatorService {
     private static final int STANDARD_STACK_LIMIT = 64;
     private static final int MAX_CHUNKS_PER_STEP = 16;
+    private static final int SCAN_BATCH_SIZE = 32;
     private static final ItemStack PROBE_STACK_64 = new ItemStack(Items.STONE, 1);
 
     // 按处理器类缓存反射字段，避免热路径重复查找内部包装成员。
@@ -112,13 +120,15 @@ public final class StorageConsolidatorService {
         }
 
         activeJob = new ConsolidationJob(player, terminal, level, network);
-        Storage_consolidator.LOGGER.info("Storage consolidation started: player={}, terminal={}, tickBudgetMs={}",
-                player.getGameProfile().getName(), terminal.getBlockPos(), Config.maxTickBudgetMs);
+        Storage_consolidator.LOGGER.info(
+                "Storage consolidation started: player={}, terminal={}, baseBudgetMs={}, adaptive={}, adaptiveCapMs={}",
+                player.getGameProfile().getName(), terminal.getBlockPos(),
+                Config.maxTickBudgetMs, Config.adaptiveTickBudget, Config.adaptiveMaxTickBudgetMs);
         player.displayClientMessage(Component.translatable("message.storage_consolidator.started"), true);
     }
 
     /**
-     * 在服务端 tick 末尾按时间预算推进整理，界面关闭不会取消已提交任务。
+     * 在服务端 tick 末尾按自适应时间预算推进整理，界面关闭不会取消已提交任务。
      */
     public static void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) {
@@ -143,9 +153,8 @@ public final class StorageConsolidatorService {
                 return;
             }
 
-            // 每 tick 刷新一次 void 升级缓存，既避免热路径重复反射，也能响应中途升级变动。
-            job.voidCache.clear();
-            TickBudget budget = new TickBudget(start, Config.maxTickBudgetMs);
+            int tickBudgetMs = resolveTickBudgetMs(event.getServer());
+            TickBudget budget = new TickBudget(start, tickBudgetMs);
             boolean finished;
             try (ConsolidationScope ignored = new ConsolidationScope()) {
                 finished = job.process(budget);
@@ -155,13 +164,13 @@ public final class StorageConsolidatorService {
             job.ticks++;
             job.maxTickNanos = Math.max(job.maxTickNanos, elapsed);
             Storage_consolidator.LOGGER.debug(
-                    "Storage consolidation tick: stage={}, ops={}, transfers={}, elapsedUs={}, finished={}",
-                    job.stage, budget.ops, budget.transfers, elapsed / 1000L, finished);
+                    "Storage consolidation tick: stage={}, budgetMs={}, ops={}, transfers={}, elapsedUs={}, finished={}",
+                    job.stage, tickBudgetMs, budget.ops, budget.transfers, elapsed / 1000L, finished);
 
             if (finished) {
                 Storage_consolidator.LOGGER.info(
                         "Storage consolidation finished: moved={}, sources={}, slots={}, groups={}, failedHandlers={}, ticks={}, elapsedMs={}, maxTickUs={}",
-                        job.moved, job.sources.size(), job.slotOrder, job.groups.size(), job.failedHandlers.size(),
+                        job.moved, job.sources.size(), job.scannedSlots, job.groups.size(), job.failedHandlers.size(),
                         job.ticks, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - job.started),
                         TimeUnit.NANOSECONDS.toMicros(job.maxTickNanos));
                 job.player.displayClientMessage(Component.translatable("message.storage_consolidator.completed", job.moved), true);
@@ -183,6 +192,29 @@ public final class StorageConsolidatorService {
                     activeJob.ticks, activeJob.moved);
         }
         activeJob = null;
+    }
+
+    /**
+     * 结合服务端近期平均刻耗时计算本 tick 可用的整理时间预算，空闲提速、重载护服。
+     */
+    private static int resolveTickBudgetMs(MinecraftServer server) {
+        int base = Math.max(1, Config.maxTickBudgetMs);
+        if (!Config.adaptiveTickBudget || server == null) {
+            return base;
+        }
+        int cap = Math.max(base, Config.adaptiveMaxTickBudgetMs);
+        float avgTickMs = server.getAverageTickTime();
+        if (avgTickMs <= 0.0f) {
+            return base;
+        }
+        if (avgTickMs >= 36.0f) {
+            return Math.max(1, Math.min(base, 2));
+        }
+        if (avgTickMs >= 28.0f) {
+            return base;
+        }
+        int headroomBudget = Math.round(34.0f - avgTickMs);
+        return Math.max(base, Math.min(cap, headroomBudget));
     }
 
     /**
@@ -221,7 +253,69 @@ public final class StorageConsolidatorService {
     }
 
     /**
-     * 可分帧推进的整理任务：网络展开 -> 槽位扫描 -> 同组双指针合并 -> 只出槽补扫 -> 高容量空槽聚合。
+     * 预计算每个库存来源的解包结果、物理容器身份、常规容器标记及每 tick 存活/销毁升级缓存。
+     */
+    private static final class InventorySource {
+        private final IItemHandler handler;
+        private final IItemHandler unwrapped;
+        private final SophisticatedInventoryAccess sophisticatedAccess;
+        private final TomStorageSourceLocation location;
+        private final BlockEntity expectedEntity;
+        private final Object physicalOwner;
+        private final int[] sidedSlots;
+        private final boolean directVanillaStandard;
+        private final boolean mayHaveHighCapacityEmpty;
+        private final boolean needsVoidReflection;
+
+        private int verifiedLiveTick = -1;
+        private boolean liveCached = true;
+        private int voidCheckedTick = -1;
+        private boolean voidCached;
+
+        private InventorySource(
+                IItemHandler handler,
+                IItemHandler unwrapped,
+                TomStorageSourceLocation location,
+                BlockEntity expectedEntity,
+                Object physicalOwner,
+                int[] sidedSlots,
+                boolean directVanillaStandard,
+                boolean mayHaveHighCapacityEmpty,
+                boolean needsVoidReflection
+        ) {
+            this.handler = handler;
+            this.unwrapped = unwrapped;
+            this.sophisticatedAccess = unwrapped instanceof SophisticatedInventoryAccess access ? access : null;
+            this.location = location;
+            this.expectedEntity = expectedEntity;
+            this.physicalOwner = physicalOwner;
+            this.sidedSlots = sidedSlots;
+            this.directVanillaStandard = directVanillaStandard;
+            this.mayHaveHighCapacityEmpty = mayHaveHighCapacityEmpty;
+            this.needsVoidReflection = needsVoidReflection;
+        }
+
+        private int physicalIndex(int slotIndex) {
+            if (sidedSlots != null) {
+                return (slotIndex >= 0 && slotIndex < sidedSlots.length) ? sidedSlots[slotIndex] : -1;
+            }
+            return slotIndex;
+        }
+
+        private boolean canSort(int slotIndex) {
+            if (sophisticatedAccess == null) {
+                return true;
+            }
+            try {
+                return sophisticatedAccess.storageConsolidator$canSort(slotIndex);
+            } catch (RuntimeException exception) {
+                return false;
+            }
+        }
+    }
+
+    /**
+     * 可分帧推进的整理任务：网络展开 -> 批量槽位扫描 -> 同组双指针合并 -> 只出槽补扫 -> 高容量空槽聚合。
      */
     private static final class ConsolidationJob {
         private static final int STAGE_COLLECT_SOURCES = 0;
@@ -236,15 +330,14 @@ public final class StorageConsolidatorService {
         private long maxTickNanos;
         private int ticks;
         private long moved;
+        private int scannedSlots;
         private int slotOrder;
 
         private final Deque<Iterator<PendingHandler>> pending = new ArrayDeque<>();
         private final Set<IItemHandler> seenHandlers = Collections.newSetFromMap(new IdentityHashMap<>());
-        private final Set<PhysicalSlot> seenPhysicalSlots = new HashSet<>();
+        private final Map<Object, BitSet> seenPhysicalSlots = new IdentityHashMap<>();
         private final Set<IItemHandler> failedHandlers = Collections.newSetFromMap(new IdentityHashMap<>());
-        private final Map<IItemHandler, Boolean> voidCache = new IdentityHashMap<>();
         private final List<InventorySource> sources = new ArrayList<>();
-        private final Map<TomStorageSourceLocation, BlockEntity> sourceEntities = new HashMap<>();
 
         private final Map<ItemKey, ItemGroup> groupMap = new HashMap<>();
         private final ItemLookupKey lookupKey = new ItemLookupKey();
@@ -288,7 +381,7 @@ public final class StorageConsolidatorService {
                 if (stage == STAGE_COLLECT_SOURCES) {
                     stepCollectSources();
                 } else if (stage == STAGE_SCAN_SLOTS) {
-                    stepScanSlots();
+                    stepScanSlots(budget);
                 } else if (stage == STAGE_MERGE_GROUPS) {
                     if (stepMergeGroups(budget)) {
                         return true;
@@ -301,7 +394,7 @@ public final class StorageConsolidatorService {
         }
 
         /**
-         * 第一阶段：展开 Tom's Storage 1.20.1 的 MultiItemHandler 树，识别独立库存并应用配置屏蔽规则。
+         * 第一阶段：展开 Tom's Storage 1.20.1 的 MultiItemHandler 树，预计算来源元信息并应用配置屏蔽规则。
          */
         private void stepCollectSources() {
             if (pending.isEmpty()) {
@@ -363,7 +456,12 @@ public final class StorageConsolidatorService {
                 return;
             }
 
-            IItemHandler inspected = unwrapForInspection(handler);
+            IItemHandler inspected;
+            try {
+                inspected = unwrapForInspection(handler);
+            } catch (RuntimeException exception) {
+                return;
+            }
             TomStorageSourceLocation location = entry.location();
             BlockEntity blockEntity = null;
             if (location == null) {
@@ -402,32 +500,87 @@ public final class StorageConsolidatorService {
                             blockId, position);
                     return;
                 }
-                if (blockEntity != null) {
-                    sourceEntities.put(location, blockEntity);
-                }
             }
 
-            sources.add(new InventorySource(handler, location));
-            Storage_consolidator.LOGGER.debug("Discovered consolidation source: index={}, pos={}, handler={}, slots={}",
-                    sources.size() - 1, location != null ? location.pos() : null, handler.getClass().getName(), slots);
+            InventorySource source = buildSource(handler, inspected, location, blockEntity);
+            if (source == null) {
+                return;
+            }
+            sources.add(source);
+            Storage_consolidator.LOGGER.debug("Discovered consolidation source: index={}, pos={}, handler={}, slots={}, directVanilla={}",
+                    sources.size() - 1, location != null ? location.pos() : null, handler.getClass().getName(), slots, source.directVanillaStandard);
+        }
+
+        private InventorySource buildSource(
+                IItemHandler handler,
+                IItemHandler unwrapped,
+                TomStorageSourceLocation location,
+                BlockEntity blockEntity
+        ) {
+            Object physicalOwner;
+            int[] sidedSlots = null;
+            boolean directVanillaStandard = false;
+            if (unwrapped instanceof SidedInvWrapper) {
+                WorldlyContainer container = readSidedContainer(unwrapped);
+                Direction side = readSidedDirection(unwrapped);
+                if (container != null && side != null) {
+                    physicalOwner = container;
+                    try {
+                        sidedSlots = container.getSlotsForFace(side);
+                    } catch (RuntimeException exception) {
+                        return null;
+                    }
+                } else {
+                    physicalOwner = unwrapped;
+                }
+            } else if (unwrapped instanceof InvWrapper wrapper) {
+                Container inv = wrapper.getInv();
+                physicalOwner = inv;
+                directVanillaStandard = (handler == unwrapped) && isStandardVanillaContainer(inv, blockEntity);
+            } else {
+                physicalOwner = unwrapped;
+            }
+
+            boolean mayHaveHighCapacityEmpty = !directVanillaStandard && !isStandardVanillaBlockEntity(blockEntity);
+            boolean needsVoidReflection = !(unwrapped instanceof SophisticatedInventoryAccess)
+                    && isSophisticatedInventoryClass(unwrapped.getClass());
+
+            return new InventorySource(
+                    handler,
+                    unwrapped,
+                    location,
+                    blockEntity,
+                    physicalOwner,
+                    sidedSlots,
+                    directVanillaStandard,
+                    mayHaveHighCapacityEmpty,
+                    needsVoidReflection
+            );
         }
 
         /**
-         * 第二阶段：逐槽扫描物品，按真实物理槽位去重并建立分组与高容量空槽索引。
+         * 第二阶段：按容器批量扫描槽位，BitSet 零分配去重，并跳过标准容器的空槽。
          */
-        private void stepScanSlots() {
+        private void stepScanSlots(TickBudget budget) {
             if (sourceScan >= sources.size()) {
                 highCapacityEmptySlots.sort(Comparator.comparingInt(EmptySlotEntry::probeLimit).reversed()
                         .thenComparingInt(entry -> entry.slot().order()));
                 stage = STAGE_MERGE_GROUPS;
                 return;
             }
-            InventorySource inventory = sources.get(sourceScan);
+
+            InventorySource source = sources.get(sourceScan);
+            if (!isSourceLive(source) || failedHandlers.contains(source.handler)) {
+                sourceScan++;
+                slotScan = 0;
+                return;
+            }
+
             int totalSlots;
             try {
-                totalSlots = inventory.handler().getSlots();
+                totalSlots = source.handler.getSlots();
             } catch (RuntimeException exception) {
-                failedHandlers.add(inventory.handler());
+                failedHandlers.add(source.handler);
                 sourceScan++;
                 slotScan = 0;
                 return;
@@ -438,48 +591,71 @@ public final class StorageConsolidatorService {
                 return;
             }
 
-            SlotRef slot = new SlotRef(inventory.handler(), inventory.location(), slotScan++, slotOrder++);
-            if (!isLive(slot) || failedHandlers.contains(slot.handler())) {
-                return;
-            }
-            if (!canSortSlot(slot)) {
-                return;
-            }
+            BitSet seenBits = seenPhysicalSlots.computeIfAbsent(source.physicalOwner, key -> new BitSet(totalSlots));
+            boolean checkHighCapEmpty = source.mayHaveHighCapacityEmpty && !hasVoidUpgrade(source);
+            int batchEnd = Math.min(totalSlots, slotScan + SCAN_BATCH_SIZE);
 
-            PhysicalSlot physical = safePhysicalSlot(slot);
-            if (physical == null || !seenPhysicalSlots.add(physical)) {
-                return;
-            }
+            while (slotScan < batchEnd) {
+                int index = slotScan++;
+                scannedSlots++;
 
-            ItemStack raw = readRawStack(slot);
-            if (raw.isEmpty()) {
-                // 仅登记潜在容量大于标准 64 的扩容空槽，避免普通空槽引发无意义搬家。
-                if (!hasVoidUpgrade(slot.handler(), voidCache)) {
-                    int probeLimit = probeEmptyCapacity(slot);
-                    if (probeLimit > STANDARD_STACK_LIMIT) {
-                        highCapacityEmptySlots.add(new EmptySlotEntry(slot, probeLimit));
-                    }
+                int physicalIndex = source.physicalIndex(index);
+                if (physicalIndex < 0 || seenBits.get(physicalIndex)) {
+                    continue;
                 }
-                return;
+                seenBits.set(physicalIndex);
+
+                if (!source.canSort(index)) {
+                    continue;
+                }
+
+                ItemStack raw;
+                try {
+                    raw = source.handler.getStackInSlot(index);
+                } catch (RuntimeException exception) {
+                    markHandlerFailed(source.handler, "Slot read failed during scan", exception);
+                    sourceScan++;
+                    slotScan = 0;
+                    return;
+                }
+
+                if (raw == null || raw.isEmpty()) {
+                    if (checkHighCapEmpty) {
+                        int probeLimit = probeEmptyCapacity(source, index);
+                        if (probeLimit > STANDARD_STACK_LIMIT) {
+                            SlotRef emptySlot = new SlotRef(source, index, physicalIndex, slotOrder++);
+                            highCapacityEmptySlots.add(new EmptySlotEntry(emptySlot, probeLimit));
+                        }
+                    }
+                    continue;
+                }
+
+                int limit = effectiveStackLimit(source, index, raw);
+                if (limit <= 0) {
+                    continue;
+                }
+
+                SlotRef slot = new SlotRef(source, index, physicalIndex, slotOrder++);
+                lookupKey.bind(raw);
+                ItemGroup group = groupMap.get(lookupKey);
+                if (group == null) {
+                    ItemKey key = new ItemKey(raw);
+                    group = new ItemGroup(key.template);
+                    groupMap.put(key, group);
+                    groups.add(group);
+                }
+                group.slots.add(new GroupSlot(slot, raw.getCount(), limit));
+                if (limit > group.maxSlotLimit) {
+                    group.maxSlotLimit = limit;
+                }
             }
 
-            int limit = effectiveStackLimit(slot, raw);
-            if (limit <= 0) {
-                return;
+            if (slotScan >= totalSlots) {
+                sourceScan++;
+                slotScan = 0;
             }
-
-            lookupKey.bind(raw);
-            ItemGroup group = groupMap.get(lookupKey);
-            if (group == null) {
-                ItemKey key = new ItemKey(raw);
-                group = new ItemGroup(key.template);
-                groupMap.put(key, group);
-                groups.add(group);
-            }
-            group.slots.add(new GroupSlot(slot, raw.getCount(), limit));
-            if (limit > group.maxSlotLimit) {
-                group.maxSlotLimit = limit;
-            }
+            budget.ops += SCAN_BATCH_SIZE;
+            budget.checkNow();
         }
 
         /**
@@ -560,7 +736,7 @@ public final class StorageConsolidatorService {
                 return;
             }
             ItemStack targetStack = readRawStack(targetEntry.slot());
-            int targetLimit = effectiveStackLimit(targetEntry.slot(), group.template);
+            int targetLimit = effectiveStackLimit(targetEntry.slot().source(), targetEntry.slot().index(), group.template);
             if (targetStack.isEmpty()
                     || !ItemStack.isSameItemSameTags(targetStack, group.template)
                     || targetLimit <= 0
@@ -568,13 +744,14 @@ public final class StorageConsolidatorService {
                 left++;
                 return;
             }
-            if (hasVoidUpgrade(targetEntry.slot().handler(), voidCache)) {
+            if (hasVoidUpgrade(targetEntry.slot().source())) {
                 extractOnlySources.add(targetEntry);
                 left++;
                 return;
             }
 
-            TransferResult result = transferStep(sourceEntry.slot(), targetEntry.slot(), group.template, targetLimit, budget);
+            TransferResult result = transferStep(
+                    sourceEntry.slot(), targetEntry.slot(), sourceStack, targetStack, group.template, targetLimit, budget);
             moved += result.movedCount();
             if (result.targetFullOrRejected()) {
                 if (result.movedCount() == 0 && !failedHandlers.contains(targetEntry.slot().handler())) {
@@ -618,13 +795,13 @@ public final class StorageConsolidatorService {
             }
 
             if (failedHandlers.contains(targetEntry.slot().handler())
-                    || hasVoidUpgrade(targetEntry.slot().handler(), voidCache)
-                    || sameSlot(sourceEntry.slot(), targetEntry.slot())) {
+                    || hasVoidUpgrade(targetEntry.slot().source())
+                    || sourceEntry.slot().samePhysicalSlot(targetEntry.slot())) {
                 extractOnlyTargetIndex++;
                 return;
             }
             ItemStack targetStack = readRawStack(targetEntry.slot());
-            int targetLimit = effectiveStackLimit(targetEntry.slot(), group.template);
+            int targetLimit = effectiveStackLimit(targetEntry.slot().source(), targetEntry.slot().index(), group.template);
             if (targetStack.isEmpty()
                     || !ItemStack.isSameItemSameTags(targetStack, group.template)
                     || targetLimit <= 0
@@ -633,7 +810,8 @@ public final class StorageConsolidatorService {
                 return;
             }
 
-            TransferResult result = transferStep(sourceEntry.slot(), targetEntry.slot(), group.template, targetLimit, budget);
+            TransferResult result = transferStep(
+                    sourceEntry.slot(), targetEntry.slot(), sourceStack, targetStack, group.template, targetLimit, budget);
             moved += result.movedCount();
             if (result.targetFullOrRejected()) {
                 extractOnlyTargetIndex++;
@@ -670,20 +848,21 @@ public final class StorageConsolidatorService {
                     advanceGroup();
                     return;
                 }
-                if (candidate.used || failedHandlers.contains(candidate.slot().handler())
-                        || !isLive(candidate.slot()) || !canSortSlot(candidate.slot())) {
+                SlotRef candidateSlot = candidate.slot();
+                if (candidate.used || failedHandlers.contains(candidateSlot.handler())
+                        || !isSourceLive(candidateSlot.source()) || !candidateSlot.source().canSort(candidateSlot.index())) {
                     return;
                 }
-                if (!readRawStack(candidate.slot()).isEmpty()) {
+                if (!readRawStack(candidateSlot).isEmpty()) {
                     candidate.used = true;
                     return;
                 }
-                if (hasVoidUpgrade(candidate.slot().handler(), voidCache)
-                        || !isValidTarget(candidate.slot(), group.template)) {
+                if (hasVoidUpgrade(candidateSlot.source())
+                        || !isValidTarget(candidateSlot, group.template)) {
                     return;
                 }
 
-                int emptyLimit = effectiveStackLimit(candidate.slot(), group.template);
+                int emptyLimit = effectiveStackLimit(candidateSlot.source(), candidateSlot.index(), group.template);
                 if (emptyLimit <= group.template.getMaxStackSize()) {
                     return;
                 }
@@ -692,7 +871,7 @@ public final class StorageConsolidatorService {
                     return;
                 }
 
-                if (previewInsert(candidate.slot(), group.template, 1) <= 0) {
+                if (previewInsert(candidateSlot, group.template, 1) <= 0) {
                     return;
                 }
 
@@ -729,13 +908,14 @@ public final class StorageConsolidatorService {
                 return;
             }
 
-            if (failedHandlers.contains(activeEmptyEntry.slot().handler())
-                    || hasVoidUpgrade(activeEmptyEntry.slot().handler(), voidCache)) {
+            SlotRef activeEmptySlot = activeEmptyEntry.slot();
+            if (failedHandlers.contains(activeEmptySlot.handler())
+                    || hasVoidUpgrade(activeEmptySlot.source())) {
                 activeEmptyEntry = null;
                 return;
             }
 
-            ItemStack targetStack = readRawStack(activeEmptyEntry.slot());
+            ItemStack targetStack = readRawStack(activeEmptySlot);
             if (!targetStack.isEmpty() && !ItemStack.isSameItemSameTags(targetStack, group.template)) {
                 activeEmptyEntry.used = true;
                 activeEmptyEntry = null;
@@ -747,7 +927,8 @@ public final class StorageConsolidatorService {
                 return;
             }
 
-            TransferResult result = transferStep(sourceEntry.slot(), activeEmptyEntry.slot(), group.template, activeEmptyLimit, budget);
+            TransferResult result = transferStep(
+                    sourceEntry.slot(), activeEmptySlot, sourceStack, targetStack, group.template, activeEmptyLimit, budget);
             if (result.movedCount() > 0) {
                 moved += result.movedCount();
                 activeEmptyEntry.used = true;
@@ -775,7 +956,7 @@ public final class StorageConsolidatorService {
                 if (stack.isEmpty() || !ItemStack.isSameItemSameTags(stack, group.template)) {
                     continue;
                 }
-                if (!canExtractSample(entry.slot(), group.template)) {
+                if (!entry.slot().source().directVanillaStandard && !canExtractSample(entry.slot(), group.template)) {
                     continue;
                 }
                 if (++count >= 2) {
@@ -802,31 +983,44 @@ public final class StorageConsolidatorService {
         }
 
         /**
-         * 分批搬运物品并在异常或部分拒收时优先退回原槽位、放不下时退回玩家背包，杜绝吞物品。
+         * 分批搬运物品并在异常或部分拒收时优先退回原槽位、放不下时退回玩家背包；标准原版容器跳过冗余模拟。
          */
-        private TransferResult transferStep(SlotRef source, SlotRef target, ItemStack template, int targetLimit, TickBudget budget) {
-            if (sameSlot(source, target)) {
+        private TransferResult transferStep(
+                SlotRef source,
+                SlotRef target,
+                ItemStack initialSourceStack,
+                ItemStack initialTargetStack,
+                ItemStack template,
+                int targetLimit,
+                TickBudget budget
+        ) {
+            if (source.samePhysicalSlot(target)) {
                 return new TransferResult(0, false, false, true);
             }
-            if (!isLive(source)) {
+            if (!isSourceLive(source.source())) {
                 failedHandlers.add(source.handler());
                 return new TransferResult(0, false, false, true);
             }
-            if (!isLive(target)) {
+            if (!isSourceLive(target.source())) {
                 failedHandlers.add(target.handler());
                 return new TransferResult(0, false, true, false);
             }
 
+            boolean fastDirectVanilla = source.source().directVanillaStandard && target.source().directVanillaStandard;
             int totalMoved = 0;
             int maxChunk = Math.max(1, template.getMaxStackSize());
+            ItemStack sourceBefore = initialSourceStack;
+            ItemStack targetBefore = initialTargetStack;
 
             for (int chunk = 0; chunk < MAX_CHUNKS_PER_STEP; chunk++) {
-                ItemStack sourceBefore = readRawStack(source);
+                if (chunk > 0) {
+                    sourceBefore = readRawStack(source);
+                    targetBefore = readRawStack(target);
+                }
                 if (sourceBefore.isEmpty() || !ItemStack.isSameItemSameTags(sourceBefore, template)) {
                     return new TransferResult(totalMoved, true, false, false);
                 }
 
-                ItemStack targetBefore = readRawStack(target);
                 int targetBeforeCount = targetBefore.isEmpty() ? 0 : targetBefore.getCount();
                 if (!targetBefore.isEmpty() && !ItemStack.isSameItemSameTags(targetBefore, template)) {
                     return new TransferResult(totalMoved, false, true, false);
@@ -839,25 +1033,31 @@ public final class StorageConsolidatorService {
 
                 int sourceBeforeCount = sourceBefore.getCount();
                 int request = Math.min(Math.min(sourceBeforeCount, targetFree), maxChunk);
-                int possible = previewInsert(target, template, request);
-                if (possible <= 0) {
-                    return new TransferResult(totalMoved, false, true, false);
-                }
+                int extractAmount;
+                if (fastDirectVanilla) {
+                    extractAmount = request;
+                } else {
+                    int possible = previewInsert(target, template, request);
+                    if (possible <= 0) {
+                        return new TransferResult(totalMoved, false, true, false);
+                    }
 
-                ItemStack extractedPreview;
-                try {
-                    extractedPreview = source.handler().extractItem(source.index(), possible, true);
-                } catch (RuntimeException exception) {
-                    markHandlerFailed(source.handler(), "Simulated extract failed", exception);
-                    return new TransferResult(totalMoved, false, false, true);
-                }
-                if (extractedPreview.isEmpty() || !ItemStack.isSameItemSameTags(extractedPreview, template)) {
-                    return new TransferResult(totalMoved, false, false, true);
+                    ItemStack extractedPreview;
+                    try {
+                        extractedPreview = source.handler().extractItem(source.index(), possible, true);
+                    } catch (RuntimeException exception) {
+                        markHandlerFailed(source.handler(), "Simulated extract failed", exception);
+                        return new TransferResult(totalMoved, false, false, true);
+                    }
+                    if (extractedPreview.isEmpty() || !ItemStack.isSameItemSameTags(extractedPreview, template)) {
+                        return new TransferResult(totalMoved, false, false, true);
+                    }
+                    extractAmount = extractedPreview.getCount();
                 }
 
                 ItemStack extracted;
                 try {
-                    extracted = source.handler().extractItem(source.index(), extractedPreview.getCount(), false);
+                    extracted = source.handler().extractItem(source.index(), extractAmount, false);
                 } catch (RuntimeException exception) {
                     markHandlerFailed(source.handler(), "Actual extract failed", exception);
                     return new TransferResult(totalMoved, false, false, true);
@@ -878,7 +1078,7 @@ public final class StorageConsolidatorService {
                 int inserted = extracted.getCount() - remainder.getCount();
                 if (!remainder.isEmpty()) {
                     Storage_consolidator.LOGGER.warn(
-                            "Target inventory accepted only part of simulated transfer; returning remainder to source/player: target={}, pos={}, slot={}, extracted={}, remainder={}",
+                            "Target inventory accepted only part of transfer; returning remainder to source/player: target={}, pos={}, slot={}, extracted={}, remainder={}",
                             target.handler().getClass().getName(), target.position(), target.index(),
                             extracted.getCount(), remainder.getCount());
                     returnItemsSafely(source, remainder);
@@ -897,6 +1097,21 @@ public final class StorageConsolidatorService {
 
                 totalMoved += inserted;
                 budget.transfers++;
+
+                if (fastDirectVanilla) {
+                    int remainingSource = sourceBeforeCount - inserted;
+                    int newTargetCount = targetBeforeCount + inserted;
+                    if (remainingSource <= 0) {
+                        return new TransferResult(totalMoved, true, newTargetCount >= targetLimit, false);
+                    }
+                    if (newTargetCount >= targetLimit) {
+                        return new TransferResult(totalMoved, false, true, false);
+                    }
+                    if (!budget.checkNow()) {
+                        return new TransferResult(totalMoved, false, false, false);
+                    }
+                    continue;
+                }
 
                 ItemStack sourceAfter = readRawStack(source);
                 int sourceAfterCount = sourceAfter.isEmpty() ? 0 : sourceAfter.getCount();
@@ -942,7 +1157,7 @@ public final class StorageConsolidatorService {
                 return;
             }
             ItemStack leftover = items;
-            if (isLive(source) && !failedHandlers.contains(source.handler())) {
+            if (isSourceLive(source.source()) && !failedHandlers.contains(source.handler())) {
                 try {
                     leftover = source.handler().insertItem(source.index(), items.copy(), false);
                 } catch (RuntimeException exception) {
@@ -961,30 +1176,77 @@ public final class StorageConsolidatorService {
             }
         }
 
-        private boolean isLive(SlotRef slot) {
-            TomStorageSourceLocation location = slot.location();
+        /**
+         * 每个库存来源每 tick 仅校验一次所在维度的区块加载与方块实体身份，消除热路径重复查表。
+         */
+        private boolean isSourceLive(InventorySource source) {
+            TomStorageSourceLocation location = source.location;
             if (location == null) {
                 return true;
             }
-            if (!location.level().isLoaded(location.pos())) {
+            if (source.verifiedLiveTick == ticks) {
+                return source.liveCached;
+            }
+            boolean live = location.level().isLoaded(location.pos())
+                    && (source.expectedEntity == null || location.level().getBlockEntity(location.pos()) == source.expectedEntity);
+            source.verifiedLiveTick = ticks;
+            source.liveCached = live;
+            return live;
+        }
+
+        private boolean hasVoidUpgrade(InventorySource source) {
+            if (!source.needsVoidReflection) {
                 return false;
             }
-            BlockEntity expected = sourceEntities.get(location);
-            return expected == null || location.level().getBlockEntity(location.pos()) == expected;
+            if (source.voidCheckedTick == ticks) {
+                return source.voidCached;
+            }
+            boolean hasVoid = detectVoidUpgradeByReflection(source.unwrapped);
+            source.voidCheckedTick = ticks;
+            source.voidCached = hasVoid;
+            return hasVoid;
         }
 
         private ItemStack readRawStack(SlotRef slot) {
-            if (!isLive(slot) || !canSortSlot(slot)) {
+            InventorySource source = slot.source();
+            if (!isSourceLive(source) || !source.canSort(slot.index())) {
                 return ItemStack.EMPTY;
             }
             try {
-                ItemStack stack = slot.handler().getStackInSlot(slot.index());
+                ItemStack stack = source.handler.getStackInSlot(slot.index());
                 return stack == null ? ItemStack.EMPTY : stack;
             } catch (RuntimeException exception) {
-                markHandlerFailed(slot.handler(), "Slot read failed", exception);
+                markHandlerFailed(source.handler, "Slot read failed", exception);
                 return ItemStack.EMPTY;
             }
         }
+    }
+
+    private static boolean isStandardVanillaBlockEntity(BlockEntity entity) {
+        if (entity == null) {
+            return false;
+        }
+        Class<?> type = entity.getClass();
+        return type == ChestBlockEntity.class
+                || type == TrappedChestBlockEntity.class
+                || type == BarrelBlockEntity.class
+                || type == ShulkerBoxBlockEntity.class;
+    }
+
+    private static boolean isStandardVanillaContainer(Container container, BlockEntity blockEntity) {
+        if (container == null) {
+            return false;
+        }
+        Class<?> type = container.getClass();
+        if (type == ChestBlockEntity.class
+                || type == TrappedChestBlockEntity.class
+                || type == BarrelBlockEntity.class) {
+            return true;
+        }
+        return container instanceof CompoundContainer
+                && blockEntity != null
+                && (blockEntity.getClass() == ChestBlockEntity.class
+                || blockEntity.getClass() == TrappedChestBlockEntity.class);
     }
 
     /**
@@ -1064,62 +1326,33 @@ public final class StorageConsolidatorService {
         return null;
     }
 
-    private static boolean canSortSlot(SlotRef slot) {
-        try {
-            IItemHandler inner = unwrapForInspection(slot.handler());
-            return !(inner instanceof SophisticatedInventoryAccess access) || access.storageConsolidator$canSort(slot.index());
-        } catch (RuntimeException exception) {
-            return false;
-        }
-    }
-
     /**
      * 探测一个空槽对标准 64 堆叠物品的真实扩容容量；1.20.1 普通容器默认上限为 64。
      */
-    private static int probeEmptyCapacity(SlotRef slot) {
+    private static int probeEmptyCapacity(InventorySource source, int index) {
         try {
-            IItemHandler inner = unwrapForInspection(slot.handler());
-            if (inner instanceof SophisticatedInventoryAccess access) {
-                return access.storageConsolidator$canSort(slot.index())
-                        ? access.storageConsolidator$stackLimit(slot.index(), PROBE_STACK_64)
-                        : 0;
+            if (source.sophisticatedAccess != null) {
+                return source.sophisticatedAccess.storageConsolidator$stackLimit(index, PROBE_STACK_64);
             }
-            return slot.handler().getSlotLimit(slot.index());
+            return source.handler.getSlotLimit(index);
         } catch (RuntimeException exception) {
             return 0;
         }
     }
 
-    private static boolean hasVoidUpgrade(IItemHandler handler, Map<IItemHandler, Boolean> cache) {
-        return cache.computeIfAbsent(handler, StorageConsolidatorService::detectVoidUpgrade);
-    }
-
-    private static boolean detectVoidUpgrade(IItemHandler handler) {
-        IItemHandler inspectedHandler;
-        try {
-            inspectedHandler = unwrapForInspection(handler);
-        } catch (RuntimeException exception) {
-            return true;
-        }
-        // 已安装 mixin 适配的库存会在 ConsolidationScope 内抑制销毁回调，可安全参与整理。
-        if (inspectedHandler instanceof SophisticatedInventoryAccess) {
-            return false;
-        }
-
-        Class<?> currentType = inspectedHandler.getClass();
-        boolean isSophisticatedHandler = false;
+    private static boolean isSophisticatedInventoryClass(Class<?> type) {
+        Class<?> currentType = type;
         while (currentType != null) {
             if (currentType.getName().equals("net.p3pp3rf1y.sophisticatedcore.inventory.InventoryHandler")) {
-                isSophisticatedHandler = true;
-                break;
+                return true;
             }
             currentType = currentType.getSuperclass();
         }
-        if (!isSophisticatedHandler) {
-            return false;
-        }
+        return false;
+    }
 
-        currentType = inspectedHandler.getClass();
+    private static boolean detectVoidUpgradeByReflection(IItemHandler inspectedHandler) {
+        Class<?> currentType = inspectedHandler.getClass();
         while (currentType != null) {
             try {
                 Method hasVoidUpgrade = currentType.getDeclaredMethod("hasVoidUpgrade");
@@ -1135,12 +1368,12 @@ public final class StorageConsolidatorService {
     }
 
     /**
-     * 穿透 Tom's Storage 过滤/代理包装及 Sophisticated Core 的缓存/过滤包装，仅供只读身份与容量检查。
+     * 穿透 Tom's Storage 过滤/代理包装及 Sophisticated Core 的缓存/过滤包装，仅供阶段 0 一次性识别底层真实库存。
      */
     private static IItemHandler unwrapForInspection(IItemHandler handler) {
         IItemHandler current = handler;
-        Set<IItemHandler> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        while (current != null && visited.add(current)) {
+        int guard = 0;
+        while (current != null && guard++ < 16) {
             if (current instanceof IProxy proxy) {
                 IItemHandler next = proxy.get();
                 if (next == null || next == current) {
@@ -1275,15 +1508,17 @@ public final class StorageConsolidatorService {
     /**
      * 计算目标槽位对指定物品的真实容量上限，并修正普通容器对 16 堆叠/不可堆叠物品返回 64 的问题。
      */
-    private static int effectiveStackLimit(SlotRef target, ItemStack template) {
+    private static int effectiveStackLimit(InventorySource source, int index, ItemStack template) {
+        if (source.directVanillaStandard) {
+            return template.getMaxStackSize();
+        }
         try {
-            IItemHandler inner = unwrapForInspection(target.handler());
-            if (inner instanceof SophisticatedInventoryAccess access) {
-                return access.storageConsolidator$canSort(target.index())
-                        ? access.storageConsolidator$stackLimit(target.index(), template)
+            if (source.sophisticatedAccess != null) {
+                return source.sophisticatedAccess.storageConsolidator$canSort(index)
+                        ? source.sophisticatedAccess.storageConsolidator$stackLimit(index, template)
                         : 0;
             }
-            int slotLimit = target.handler().getSlotLimit(target.index());
+            int slotLimit = source.handler.getSlotLimit(index);
             if (slotLimit <= 0) {
                 return 0;
             }
@@ -1293,35 +1528,6 @@ public final class StorageConsolidatorService {
             return slotLimit;
         } catch (RuntimeException exception) {
             return 0;
-        }
-    }
-
-    private static boolean sameSlot(SlotRef first, SlotRef second) {
-        PhysicalSlot a = safePhysicalSlot(first);
-        PhysicalSlot b = safePhysicalSlot(second);
-        return a != null && a.equals(b);
-    }
-
-    private static PhysicalSlot safePhysicalSlot(SlotRef slot) {
-        try {
-            IItemHandler handler = unwrapForInspection(slot.handler());
-            if (handler instanceof SidedInvWrapper) {
-                WorldlyContainer container = readSidedContainer(handler);
-                Direction side = readSidedDirection(handler);
-                if (container != null && side != null) {
-                    int index = SidedInvWrapper.getSlot(container, slot.index(), side);
-                    if (index < 0) {
-                        return null;
-                    }
-                    return new PhysicalSlot(container, index);
-                }
-            }
-            if (handler instanceof InvWrapper wrapper) {
-                return new PhysicalSlot(wrapper.getInv(), slot.index());
-            }
-            return new PhysicalSlot(handler, slot.index());
-        } catch (RuntimeException exception) {
-            return null;
         }
     }
 
@@ -1368,27 +1574,20 @@ public final class StorageConsolidatorService {
         }
     }
 
-    private record PhysicalSlot(Object inventory, int index) {
-        @Override
-        public boolean equals(Object other) {
-            return other instanceof PhysicalSlot slot && inventory == slot.inventory && index == slot.index;
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * System.identityHashCode(inventory) + index;
-        }
-    }
-
     private record PendingHandler(IItemHandler handler, TomStorageSourceLocation location) {
     }
 
-    private record InventorySource(IItemHandler handler, TomStorageSourceLocation location) {
-    }
+    private record SlotRef(InventorySource source, int index, int physicalIndex, int order) {
+        private IItemHandler handler() {
+            return source.handler;
+        }
 
-    private record SlotRef(IItemHandler handler, TomStorageSourceLocation location, int index, int order) {
         private BlockPos position() {
-            return location != null ? location.pos() : null;
+            return source.location != null ? source.location.pos() : null;
+        }
+
+        private boolean samePhysicalSlot(SlotRef other) {
+            return source.physicalOwner == other.source.physicalOwner && physicalIndex == other.physicalIndex;
         }
     }
 

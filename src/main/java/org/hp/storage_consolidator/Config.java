@@ -26,19 +26,33 @@ public final class Config {
             BUILDER.comment(
                     "无法解析到真实方块位置的库存是否跳过。开启可以避免处理未知的虚拟库存。"
             ).define("skipUnknownSources", true);
-    /** 单次服务端 tick 用于整理的最大时间预算（毫秒）。 */
+    /** 单次服务端 tick 用于整理的基础时间预算（毫秒）。 */
     private static final ForgeConfigSpec.IntValue MAX_TICK_BUDGET_MS =
             BUILDER.comment(
-                    "每次服务端 tick 用于整理的最大时间预算（毫秒）。调低可减少对 TPS 的影响，调高可加快大型仓储的整理速度。"
+                    "每次服务端 tick 用于整理的基础时间预算（毫秒）。调低可减少对 TPS 的影响，调高可加快大型仓储的整理速度。"
             ).defineInRange("maxTickBudgetMs", 4, 1, 50);
+    /** 是否按服务端近期平均刻耗时（MSPT）自适应调整单刻预算。 */
+    private static final ForgeConfigSpec.BooleanValue ADAPTIVE_TICK_BUDGET =
+            BUILDER.comment(
+                    "是否根据服务端近期平均刻耗时（MSPT）自适应调整单刻整理预算：服务端空闲时自动提速，高负载时自动回落保护 TPS。"
+            ).define("adaptiveTickBudget", true);
+    /** 自适应预算允许放宽到的最高单刻耗时上限（毫秒）。 */
+    private static final ForgeConfigSpec.IntValue ADAPTIVE_MAX_TICK_BUDGET_MS =
+            BUILDER.comment(
+                    "开启自适应预算后，服务端空闲时单刻允许放宽到的最高时间预算（毫秒）。默认 16ms 仍保留充足余量以维持 20 TPS。"
+            ).defineInRange("adaptiveMaxTickBudgetMs", 16, 1, 40);
     /** 对外暴露的配置规格。 */
     public static final ForgeConfigSpec SPEC = BUILDER.build();
     /** 规范化后的跳过模组集合。 */
     public static Set<String> blockedSourceModIds = Collections.emptySet();
     /** 是否跳过未知来源。 */
     public static boolean skipUnknownSources = true;
-    /** 单次服务端 tick 整理时间预算（毫秒）。 */
+    /** 单次服务端 tick 整理基础时间预算（毫秒）。 */
     public static int maxTickBudgetMs = 4;
+    /** 是否开启自适应时间预算。 */
+    public static boolean adaptiveTickBudget = true;
+    /** 自适应最高单刻时间预算（毫秒）。 */
+    public static int adaptiveMaxTickBudgetMs = 16;
 
     /** 禁止实例化配置类。 */
     private Config() {
@@ -61,5 +75,7 @@ public final class Config {
                 .collect(Collectors.toUnmodifiableSet());
         skipUnknownSources = SKIP_UNKNOWN_SOURCES.get();
         maxTickBudgetMs = MAX_TICK_BUDGET_MS.get();
+        adaptiveTickBudget = ADAPTIVE_TICK_BUDGET.get();
+        adaptiveMaxTickBudgetMs = ADAPTIVE_MAX_TICK_BUDGET_MS.get();
     }
 }
