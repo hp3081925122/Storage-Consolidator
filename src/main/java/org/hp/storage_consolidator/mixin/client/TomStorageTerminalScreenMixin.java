@@ -39,11 +39,14 @@ public abstract class TomStorageTerminalScreenMixin extends Screen implements To
 
     @Inject(method = "init", at = @At("TAIL"))
     private void storageConsolidator$addConsolidateButton(CallbackInfo callbackInfo) {
-        int buttonWidth = 16;
-        int buttonHeight = 16;
-        int buttonX = buttonTallMode.getX();
-        int buttonY = buttonTallMode.getY() + 18;
         Component label = Component.translatable("button.storage_consolidator.consolidate");
+        int buttonHeight = 16;
+        int anchorRight = buttonTallMode.getX() + buttonTallMode.getWidth();
+        int maxWidth = Math.max(16, anchorRight - 4);
+        // 按本地化文本宽度自适应加宽并右对齐侧边按钮列，避免“整理”二字在 16px 按钮内拥挤或裁切。
+        int buttonWidth = Math.min(Math.max(16, this.font.width(label) + 8), maxWidth);
+        int buttonX = anchorRight - buttonWidth;
+        int buttonY = buttonTallMode.getY() + 18;
         storageConsolidator$consolidateButton = addRenderableWidget(Button.builder(
                 label,
                 button -> {
@@ -64,11 +67,14 @@ public abstract class TomStorageTerminalScreenMixin extends Screen implements To
         if (storageConsolidator$consolidateButton == null || buttonTallMode == null) {
             return;
         }
-        int nextX = buttonTallMode.getX();
+        int buttonWidth = storageConsolidator$consolidateButton.getWidth();
+        int anchorRight = buttonTallMode.getX() + buttonTallMode.getWidth();
+        int nextX = anchorRight - buttonWidth;
         int nextY = buttonTallMode.getY() + 18;
         if (nextY + 18 > maxBottomY) {
             nextY = buttonSortingType != null ? buttonSortingType.getY() : buttonTallMode.getY();
-            nextX -= 18;
+            int baseLeft = buttonSortingType != null ? buttonSortingType.getX() : buttonTallMode.getX();
+            nextX = Math.max(2, baseLeft - buttonWidth - 2);
         }
         storageConsolidator$consolidateButton.setPosition(nextX, nextY);
         Storage_consolidator.LOGGER.debug(
