@@ -2,9 +2,9 @@ package org.hp.storage_consolidator.mixin;
 
 import net.minecraft.world.item.ItemStack;
 import net.p3pp3rf1y.sophisticatedcore.api.IStorageWrapper;
-import net.p3pp3rf1y.sophisticatedcore.inventory.InventoryHandler;
 import net.p3pp3rf1y.sophisticatedcore.inventory.IInventoryPartHandler;
 import net.p3pp3rf1y.sophisticatedcore.inventory.IItemHandlerSimpleInserter;
+import net.p3pp3rf1y.sophisticatedcore.inventory.InventoryHandler;
 import net.p3pp3rf1y.sophisticatedcore.settings.nosort.NoSortSettingsCategory;
 import org.hp.storage_consolidator.access.SophisticatedInventoryAccess;
 import org.hp.storage_consolidator.compat.ConsolidationScope;
@@ -76,5 +76,13 @@ public abstract class SophisticatedInventoryMixin implements SophisticatedInvent
     @Inject(method = "runOnAfterExtract", at = @At("HEAD"), cancellable = true)
     private void storageConsolidator$afterExtract(int slot, IItemHandlerSimpleInserter handler, ItemStack original, CallbackInfo ci) {
         if (ConsolidationScope.active()) ci.cancel();
+    }
+
+    /** 整理期间合并同一容器的重复整箱 NBT 序列化与保存，作用域结束时统一落盘一次。 */
+    @Inject(method = "saveInventory()V", at = @At("HEAD"), cancellable = true)
+    private void storageConsolidator$deferSaveInventory(CallbackInfo ci) {
+        if (ConsolidationScope.deferSave(this, ((InventoryHandler) (Object) this)::saveInventory)) {
+            ci.cancel();
+        }
     }
 }
