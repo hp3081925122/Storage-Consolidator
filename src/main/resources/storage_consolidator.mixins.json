@@ -14,7 +14,8 @@
     "TomStorageProxyInventoryAccessMixin"
   ],
   "client": [
-    "client.TomStorageTerminalScreenMixin"
+    "client.TomStorageTerminalScreenMixin",
+    "client.TomStorageCraftingTerminalScreenMixin"
   ],
   "injectors": {
     "defaultRequire": 1

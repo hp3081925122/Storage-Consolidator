@@ -29,8 +29,6 @@ public final class Storage_consolidator {
         NeoForge.EVENT_BUS.addListener(StressTestCommand::register);
         // 按服务端 tick 推进整理，并在世界退出后释放任务。
         NeoForge.EVENT_BUS.addListener(StorageConsolidatorService::onServerTick);
-        // 记录服务端主体开始时间，用于区分整理耗时与其他服务端工作。
-        NeoForge.EVENT_BUS.addListener(StorageConsolidatorService::onServerTickPre);
         NeoForge.EVENT_BUS.addListener(StorageConsolidatorService::onServerStopped);
     }
 
