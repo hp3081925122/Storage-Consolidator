@@ -25,6 +25,7 @@ import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.IItemHandlerModifiable;
 import org.hp.storage_consolidator.Storage_consolidator;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -37,6 +38,9 @@ public final class StressTestCommand {
     private static final int MAX_COPIES_PER_TYPE = 64;
     private static final int GRID_WIDTH = 8;
     private static final int GRID_DEPTH = 8;
+
+    private static volatile boolean starOptimizedDirtyLookupDone;
+    private static volatile Method starOptimizedMarkDirtyAtMethod;
 
     private static final List<ResourceLocation> TEST_ITEMS = List.of(
             ResourceLocation.fromNamespaceAndPath("minecraft", "dirt"),
@@ -172,6 +176,7 @@ public final class StressTestCommand {
         for (int index = 0; index < placedContainers.size(); index++) {
             actualStacks += fillContainer(level, placedContainers.get(index).position(), slotsPerContainer, index);
         }
+        notifyStarOptimizedConnectorDirty(level.getBlockEntity(connectorPos), connectorPos);
         int generatedStacks = actualStacks;
         source.sendSuccess(
                 () -> Component.translatable(
@@ -245,6 +250,35 @@ public final class StressTestCommand {
             }
         }
         return written;
+    }
+
+    /**
+     * 若安装了 Toms Storage Star Optimized，主动通知连接器缓存脏，避免 setBlock 建测试场后等待 200 刻定时重扫。
+     */
+    private static void notifyStarOptimizedConnectorDirty(BlockEntity connector, BlockPos originPos) {
+        if (connector == null || originPos == null) {
+            return;
+        }
+        Method method = starOptimizedMarkDirtyAtMethod;
+        if (!starOptimizedDirtyLookupDone) {
+            try {
+                method = connector.getClass().getMethod("tsso$markDirtyAt", BlockPos.class, boolean.class);
+                method.setAccessible(true);
+            } catch (ReflectiveOperationException ignored) {
+                method = null;
+            }
+            starOptimizedMarkDirtyAtMethod = method;
+            starOptimizedDirtyLookupDone = true;
+        }
+        if (method == null) {
+            return;
+        }
+        try {
+            method.invoke(connector, originPos, Boolean.TRUE);
+            Storage_consolidator.LOGGER.debug("Notified Star Optimized connector cache dirty at {}", originPos);
+        } catch (ReflectiveOperationException | RuntimeException exception) {
+            Storage_consolidator.LOGGER.debug("Failed to notify Star Optimized connector cache dirty at {}", originPos, exception);
+        }
     }
 
     private record ContainerDefinition(String name, ResourceLocation blockId) {

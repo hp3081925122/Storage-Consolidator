@@ -16,6 +16,12 @@ public abstract class TomStorageTerminalBlockEntityMixin implements TomStorageTe
     @Shadow
     private NetworkInventory itemCache;
 
+    @Shadow
+    private boolean updateItems;
+
+    @Shadow
+    private long changeTracker;
+
     /**
      * 返回当前终端的服务端网络访问器。
      */
@@ -27,5 +33,14 @@ public abstract class TomStorageTerminalBlockEntityMixin implements TomStorageTe
             return null;
         }
         return itemCache.getAccess(level, terminal.getBlockPos());
+    }
+
+    /**
+     * 整理写入底层容器后标脏并翻转追踪签名，确保终端与 Star Optimized 在下一刻立即重扫并解除同步节流。
+     */
+    @Override
+    public void storageConsolidator$markDirty() {
+        updateItems = true;
+        changeTracker ^= 0x5555555555555555L;
     }
 }
