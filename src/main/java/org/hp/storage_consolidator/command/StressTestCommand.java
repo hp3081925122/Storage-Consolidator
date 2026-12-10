@@ -24,6 +24,7 @@ import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.items.IItemHandler;
 import net.minecraftforge.items.IItemHandlerModifiable;
 import org.hp.storage_consolidator.Storage_consolidator;
+import org.hp.storage_consolidator.compat.StarOptimizedCompat;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -176,6 +177,7 @@ public final class StressTestCommand {
         for (int index = 0; index < placedContainers.size(); index++) {
             actualStacks += fillContainer(level, placedContainers.get(index).position(), slotsPerContainer, index);
         }
+        StarOptimizedCompat.notifyConnectorDirty(level.getBlockEntity(connectorPos), connectorPos);
         int generatedStacks = actualStacks;
         source.sendSuccess(
                 () -> Component.translatable(

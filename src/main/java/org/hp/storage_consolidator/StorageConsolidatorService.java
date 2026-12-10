@@ -145,6 +145,9 @@ public final class StorageConsolidatorService {
                     || !job.level.isLoaded(job.terminal.getBlockPos())
                     || job.terminal.isRemoved()
                     || (job.ticks % 20 == 0 && access.storageConsolidator$getItemHandler() != job.root)) {
+                if (job.moved > 0 && job.level.isLoaded(job.terminal.getBlockPos()) && !job.terminal.isRemoved()) {
+                    access.storageConsolidator$markDirty();
+                }
                 job.player.displayClientMessage(Component.translatable("message.storage_consolidator.cancelled"), true);
                 activeJob = null;
                 Storage_consolidator.LOGGER.info(
@@ -168,6 +171,12 @@ public final class StorageConsolidatorService {
                     job.stage, tickBudgetMs, budget.ops, budget.transfers, elapsed / 1000L, finished);
 
             if (finished) {
+                if (job.moved > 0) {
+                    access.storageConsolidator$markDirty();
+                    Storage_consolidator.LOGGER.debug(
+                            "Marked terminal dirty for immediate rescan/sync: terminal={}, moved={}",
+                            job.terminal.getBlockPos(), job.moved);
+                }
                 Storage_consolidator.LOGGER.info(
                         "Storage consolidation finished: moved={}, sources={}, slots={}, groups={}, failedHandlers={}, ticks={}, elapsedMs={}, maxTickUs={}",
                         job.moved, job.sources.size(), job.scannedSlots, job.groups.size(), job.failedHandlers.size(),

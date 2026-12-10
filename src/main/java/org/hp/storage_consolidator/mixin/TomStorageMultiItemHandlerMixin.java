@@ -16,15 +16,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.util.IdentityHashMap;
 import java.util.Map;
 
-/** 在 MultiItemHandler 刷新周期内维护各子处理器对应的真实方块位置。 */
-@Mixin(value = MultiItemHandler.class, remap = false)
+/** 在 MultiItemHandler 刷新周期内维护各子处理器对应的真实方块位置（高优先级以兼容覆写 clear 的优化模组）。 */
+@Mixin(value = MultiItemHandler.class, priority = 1100, remap = false)
 public abstract class TomStorageMultiItemHandlerMixin implements TomStorageMultiItemHandlerAccess {
     @Unique
     private final Map<IItemHandler, TomStorageSourceLocation> storageConsolidator$locations = new IdentityHashMap<>();
 
+    @Unique
+    private boolean storageConsolidator$locationSyncNeeded;
+
     @Inject(method = "clear", at = @At("HEAD"))
     private void storageConsolidator$clearLocations(CallbackInfo ci) {
         storageConsolidator$locations.clear();
+        storageConsolidator$locationSyncNeeded = true;
     }
 
     @Override
@@ -46,5 +50,19 @@ public abstract class TomStorageMultiItemHandlerMixin implements TomStorageMulti
     @Override
     public TomStorageSourceLocation storageConsolidator$getLocation(IItemHandler handler) {
         return handler == null ? null : storageConsolidator$locations.get(handler);
+    }
+
+    @Override
+    public boolean storageConsolidator$consumeLocationSyncNeeded() {
+        if (!storageConsolidator$locationSyncNeeded) {
+            return false;
+        }
+        storageConsolidator$locationSyncNeeded = false;
+        return true;
+    }
+
+    @Override
+    public void storageConsolidator$markLocationsSynced() {
+        storageConsolidator$locationSyncNeeded = false;
     }
 }
